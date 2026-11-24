@@ -14,6 +14,9 @@ add_executable(unit_tests main.cpp consumer.cpp transitions.cpp
 	api_regressions.cpp api_roundtrip.cpp api_seek.cpp api_state.cpp
 	api_stream.cpp api_threads.cpp api_unit.cpp api_watch.cpp
 	api_header_read.cpp
+	api_hogg_redo.cpp
+	api_hogg_batch.cpp
+	api_hogg_scan.cpp
 )
 target_link_libraries(unit_tests PRIVATE test_support zlib-ng::zlib
 	Threads::Threads)

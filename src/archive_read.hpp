@@ -364,63 +364,28 @@ cleanup:
 	return status;
 }
 
-static inline pg_status pg_hogg_data(pg_source *source,
-		uint64_t table_base, uint64_t ea_base, uint64_t metadata_end,
-		uint32_t file_count, uint32_t ea_count, uint32_t data_file,
+static inline pg_status pg_hogg_data_payload(int fd, uint64_t file_size,
+		uint64_t payload_offset, uint32_t stored_size,
+		uint32_t unpacked_size, const uint8_t *expected,
 		uint8_t **bytes_out, pg_pool_value **slots_out,
 		uint32_t *count_out)
 {
-	uint64_t file_size = (uint64_t)source->identity.st_size;
-	uint8_t file_record[32];
-	uint8_t ea[16];
 	uint8_t *bytes = NULL;
 	pg_pool_value *slots = NULL;
-	uint32_t stored_size;
-	uint32_t unpacked_size;
-	uint32_t ea_id;
 	uint32_t count;
-	uint64_t payload_offset;
 	pg_status status;
 	pg_md5 hash;
 	uint8_t digest[16];
 	pg_pool_frame frame = {};
 	uint32_t parsed_count = 0;
 
-	if (data_file == UINT32_MAX)
-		return PG_OK;
-	if (data_file >= file_count)
-		return PG_CORRUPT;
-	status = pg_read_span(source->fd, file_size,
-		table_base + (uint64_t)data_file * 32,
-		file_record, sizeof(file_record));
-	if (status != PG_OK)
-		return status;
-	stored_size = pg_read_u32(file_record + 8);
-	payload_offset = pg_read_u64(file_record);
-	if (stored_size == UINT32_MAX ||
-		(stored_size && (payload_offset < metadata_end ||
-		payload_offset > file_size ||
-		stored_size > file_size - payload_offset)))
-		return PG_CORRUPT;
-	if (pg_read_u16(file_record + 24) != 0xfffe)
-		return PG_CORRUPT;
-	ea_id = pg_read_u32(file_record + 28);
-	if (ea_id >= ea_count)
-		return PG_CORRUPT;
-	status = pg_read_span(source->fd, file_size,
-		ea_base + (uint64_t)ea_id * 16, ea, sizeof(ea));
-	if (status != PG_OK)
-		return status;
-	if (pg_read_u32(ea + 12) & 1)
-		return PG_CORRUPT;
-	unpacked_size = pg_read_u32(ea + 8);
 	if (stored_size < 8)
 		return PG_CORRUPT;
 	bytes = (uint8_t *)malloc(stored_size);
 	if (!bytes)
 		return PG_NOMEM;
-	status = pg_read_span(source->fd, file_size,
-		payload_offset, bytes, stored_size);
+	status = pg_read_span(fd, file_size, payload_offset, bytes,
+		stored_size);
 	if (status != PG_OK)
 		goto fail;
 	if (unpacked_size) {
@@ -452,11 +417,11 @@ static inline pg_status pg_hogg_data(pg_source *source,
 		bytes = logical;
 		stored_size = unpacked_size;
 	}
-	if (memcmp(file_record + 16, "\0\0\0\0", 4) != 0) {
+	if (memcmp(expected, "\0\0\0\0", 4) != 0) {
 		pg_md5_init(&hash);
 		pg_md5_update(&hash, bytes, stored_size);
 		pg_md5_finish(&hash, digest);
-		if (memcmp(file_record + 16, digest, 4) != 0) {
+		if (memcmp(expected, digest, 4) != 0) {
 			status = PG_CHECKSUM;
 			goto fail;
 		}
@@ -498,6 +463,50 @@ fail:
 	free(slots);
 	free(bytes);
 	return status;
+}
+
+static inline pg_status pg_hogg_data(pg_source *source,
+		uint64_t table_base, uint64_t ea_base, uint64_t metadata_end,
+		uint32_t file_count, uint32_t ea_count, uint32_t data_file,
+		uint8_t **bytes_out, pg_pool_value **slots_out,
+		uint32_t *count_out)
+{
+	if (data_file == UINT32_MAX)
+		return PG_OK;
+	if (data_file >= file_count)
+		return PG_CORRUPT;
+	uint64_t file_size = (uint64_t)source->identity.st_size;
+	uint8_t file_record[32];
+	pg_status status = pg_read_span(source->fd, file_size,
+		table_base + (uint64_t)data_file * 32,
+		file_record, sizeof(file_record));
+
+	if (status != PG_OK)
+		return status;
+	uint32_t stored_size = pg_read_u32(file_record + 8);
+	uint64_t payload_offset = pg_read_u64(file_record);
+
+	if (stored_size == UINT32_MAX ||
+		(stored_size && (payload_offset < metadata_end ||
+		payload_offset > file_size ||
+		stored_size > file_size - payload_offset)) ||
+		pg_read_u16(file_record + 24) != 0xfffe)
+		return PG_CORRUPT;
+	uint32_t ea_id = pg_read_u32(file_record + 28);
+
+	if (ea_id >= ea_count)
+		return PG_CORRUPT;
+	uint8_t ea[16];
+
+	status = pg_read_span(source->fd, file_size,
+		ea_base + (uint64_t)ea_id * 16, ea, sizeof(ea));
+	if (status != PG_OK)
+		return status;
+	if (pg_read_u32(ea + 12) & 1)
+		return PG_CORRUPT;
+	return pg_hogg_data_payload(source->fd, file_size, payload_offset,
+		stored_size, pg_read_u32(ea + 8), file_record + 16, bytes_out,
+		slots_out, count_out);
 }
 
 static inline pg_status pg_hogg_index_records(pg_source *source)

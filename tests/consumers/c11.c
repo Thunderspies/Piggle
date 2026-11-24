@@ -95,6 +95,17 @@ int piggle_c11_contract(void)
 		pg_writer_open_source_stored(NULL, "a", &stored,
 			&writer, &contract_error) != PG_INVALID || writer)
 		return 1;
+	pg_hogg_batch *batch = NULL;
+	pg_hogg_scan *scan = NULL;
+
+	pg_hogg_named_edit named = {PG_HOGG_ADD, "a", &stored};
+
+	if (pg_hogg_batch_begin_named(NULL, "invalid", PG_CHECKSUM_LOGICAL,
+			&named, 1, &batch, &contract_error) != PG_INVALID ||
+		batch ||
+		pg_hogg_batch_close(&batch, &contract_error) != PG_OK ||
+		pg_hogg_scan_close(&scan, &contract_error) != PG_OK)
+		return 1;
 	pg_context *context = NULL;
 	pg_error error;
 	char name[32];

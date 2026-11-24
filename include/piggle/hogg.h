@@ -1,0 +1,214 @@
+/* HOGG v10 batch editing, physical inspection, and salvage. */
+#ifndef PIGGLE_HOGG_H
+#define PIGGLE_HOGG_H
+#include <piggle/archive_builder.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct pg_hogg_batch pg_hogg_batch;
+typedef struct pg_hogg_scan pg_hogg_scan;
+
+/* Little-endian wire rows. has_ea is 0 or 1. name is the resolved original
+ * spelling, or NULL for an unnamed record. An empty cached header is absent.
+ * For input, supply resolved values when the donor rows reference them.
+ * Batch creation copies the rows and spans and assigns all destination IDs
+ * and offsets. The rows determine lengths, encoding, timestamp, and digest.
+ */
+typedef struct pg_hogg_record {
+	uint8_t file[32];
+	uint8_t ea[16];
+	int has_ea;
+	const char *name;
+	const void *cached_header;
+	size_t cached_header_size;
+} pg_hogg_record;
+
+enum { PG_HOGG_ADD = 0, PG_HOGG_REPLACE, PG_HOGG_REMOVE };
+typedef struct pg_hogg_edit {
+	uint32_t kind;
+	uint32_t destination_slot; /* Ignored for ADD. */
+	const pg_hogg_record *record; /* Required except for REMOVE. */
+} pg_hogg_edit;
+
+/* Named edits select the pre-batch winner for a normalized file name under
+ * the writer lease.
+ * ADD requires an absent name; REPLACE and REMOVE require an existing name.
+ * Match exact file names; implied directories do not occupy a file name.
+ * Duplicate normalized names are INVALID. REMOVE requires NULL options;
+ * other edits require stored-write options with the archive checksum domain.
+ * Replacement preserves original_name; an override is INVALID. ADD may
+ * supply an original_name normalizing to name. A cached header requires
+ * its bytes at batch creation.
+ * The ordinary stored-write metadata and format limits apply. Caller accepts
+ * the stored payload. Physical edits remain available for exact slot selection.
+ */
+typedef struct pg_hogg_named_edit {
+	uint32_t kind;
+	const char *name;
+	const pg_stored_write_options *options;
+} pg_hogg_named_edit;
+
+/* Open an existing HOGG v10 for one batch of physical edits. Requires a
+ * regular, singly linked destination and an exclusive writer lease. The
+ * caller keeps other HOGG consumers out through commit or recovery.
+ * Edits, count (>0), and out are required. Copy all descriptors; clear out
+ * on failure. Use the archive's checksum domain for all input records.
+ * Targets refer to the pre-batch table. Duplicate targets are INVALID.
+ * ADD uses free slots after removals. Destination metadata stays live until
+ * commit. Serialize access to the batch and each owned writer.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_begin(pg_context *context,
+		const char *archive, uint32_t checksum_domain,
+		const pg_hogg_edit *edits, size_t count, pg_hogg_batch **out,
+		pg_error *error);
+
+/* Begin an ordinary batch using named edits. The same lease, ownership,
+ * ordering, and publication contracts apply as for pg_hogg_batch_begin.
+ * Descriptors are copied; out is NULL on failure. ADD on an occupied name
+ * returns EXISTS; absent REPLACE or REMOVE returns NOT_FOUND.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_begin_named(pg_context *context,
+		const char *archive, uint32_t checksum_domain,
+		const pg_hogg_named_edit *edits, size_t count,
+		pg_hogg_batch **out, pg_error *error);
+
+/* Open the next non-removal edit in input order. Payload bytes are already
+ * accepted by the caller, as for the stored builder writer. Use ordinary
+ * write/finish/close. Finish seals exactly the declared stored size. Close
+ * without finish permits retry of that entry. Close before opening another
+ * writer. END means every payload was staged. out is NULL on failure/END.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_open_writer(pg_hogg_batch *batch,
+		pg_writer **out, pg_error *error);
+
+/* Require all payloads sealed and the writer closed. Make the redo durable,
+ * install the entire batch and complete the redo. After an accepted commit
+ * attempt, only close is allowed. RECOVERY_REQUIRED means the batch must
+ * roll forward, INDETERMINATE means redo selection was uncertain, and
+ * COMMITTED means installation succeeded with a later cleanup error.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_commit(pg_hogg_batch *batch,
+		pg_error *error);
+
+/* Release ownership, without implicit commit. A live writer returns BUSY.
+ * NULL *batch succeeds. Unselected staged bytes may remain unreferenced.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_close(pg_hogg_batch **batch,
+		pg_error *error);
+
+typedef struct pg_hogg_transfer {
+	uint32_t kind;
+	uint32_t destination_slot; /* Ignored for ADD. */
+	uint32_t donor_slot; /* Ignored for REMOVE. */
+} pg_hogg_transfer;
+
+/* Read physical slots from one separate HOGG and apply the batch. Both
+ * archives use checksum_domain. The caller accepts the donor payloads.
+ * Borrow paths and edits through return. donor may be NULL for removals
+ * only. Otherwise the donor must have a readable current view.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_apply(pg_context *context,
+		const char *archive, const char *donor,
+		uint32_t checksum_domain, const pg_hogg_transfer *edits,
+		size_t count, pg_error *error);
+
+enum { PG_HOGG_CURRENT = 0, PG_HOGG_REDO };
+typedef struct pg_hogg_candidate {
+	pg_hogg_record record;
+	uint32_t view;
+	uint32_t slot;
+	pg_status name_status;
+	pg_status header_status;
+	pg_status payload_status;
+} pg_hogg_candidate;
+
+/* A path-based scan pins a regular file with a lease. It accepts damaged
+ * HOGGs, including failed normal opens. Inspect available current and
+ * pending batch redo views. Checksum domain is explicit. Candidate spans
+ * borrow the scan lifetime. Serialize access to the scan.
+ */
+PG_API pg_status PG_CALL pg_hogg_scan_open(pg_context *context,
+		const char *archive, uint32_t checksum_domain,
+		pg_hogg_scan **out, pg_error *error);
+
+/* Visit live user slots in physical order, current view first. END means
+ * exhaustion. Candidate statuses here describe metadata and range validity.
+ * NOT_FOUND for a name or header denotes an absent value.
+ */
+PG_API pg_status PG_CALL pg_hogg_scan_next(pg_hogg_scan *scan,
+		pg_hogg_candidate *out, pg_error *error);
+
+/* Fetch one candidate without advancing iteration. */
+PG_API pg_status PG_CALL pg_hogg_scan_record(pg_hogg_scan *scan,
+		uint32_t view, uint32_t slot, pg_hogg_candidate *out,
+		pg_error *error);
+
+/* Check encoding, lengths and digest for this payload. NO_CHECKSUM means
+ * the encoding and lengths passed and the archive digest was absent.
+ */
+PG_API pg_status PG_CALL pg_hogg_scan_verify(pg_hogg_scan *scan,
+		uint32_t view, uint32_t slot, pg_error *error);
+
+/* Read the bounded stored range starting at a payload-relative offset.
+ * This supplies bytes for independent verification. Positive reads at
+ * end return END. bytes is required and initialized to zero.
+ */
+PG_API pg_status PG_CALL pg_hogg_scan_read_stored(pg_hogg_scan *scan,
+		uint32_t view, uint32_t slot, uint64_t offset, void *buffer,
+		size_t capacity, size_t *bytes, pg_error *error);
+
+/* Release a scan and its lease. NULL *scan succeeds. */
+PG_API pg_status PG_CALL pg_hogg_scan_close(pg_hogg_scan **scan,
+		pg_error *error);
+
+typedef struct pg_hogg_report {
+	pg_status current_status;
+	pg_status redo_status; /* NOT_FOUND when no pending batch exists. */
+	uint64_t verified;
+	uint64_t damaged;
+	uint64_t unverified;
+	uint64_t unnamed;
+	uint64_t missing_headers;
+	uint64_t saved;
+	uint64_t omitted;
+} pg_hogg_report;
+
+/* A report visitor receives fully checked payload status. Spans borrow
+ * through return. Return PG_OK to continue or an error to stop.
+ */
+typedef pg_status(PG_CALL *pg_hogg_visit_fn)(
+		void *state, const pg_hogg_candidate *entry);
+
+/* Verify the available views and report all findings. A successful scan
+ * returns PG_OK even when findings indicate damage. report is required,
+ * visit is optional. A visitor may stop the scan with an error status.
+ */
+PG_API pg_status PG_CALL pg_hogg_check(pg_context *context,
+		const char *archive, uint32_t checksum_domain,
+		pg_hogg_visit_fn visit, void *state, pg_hogg_report *report,
+		pg_error *error);
+
+/* Build a separate exclusive HOGG from verified, named visible entries.
+ * Prefer valid pending redo metadata. Preserve available cached headers.
+ * Report omissions and publish a useful subset with PG_PARTIAL. A clean
+ * empty view can publish an empty HOGG. Source is retained for inspection.
+ * report is required and visit is optional.
+ */
+PG_API pg_status PG_CALL pg_hogg_salvage(pg_context *context,
+		const char *archive, const char *destination,
+		uint32_t checksum_domain, pg_hogg_visit_fn visit, void *state,
+		pg_hogg_report *report, pg_error *error);
+
+/* Reverify this captured HOGG file under its writable source lease. Free
+ * its file slot after a checksum or codec failure, retaining EA and payload
+ * bytes for other references. Healthy -> CONFLICT, no digest -> NO_CHECKSUM.
+ * Reuse the normal durable delete and publication status contract.
+ */
+PG_API pg_status PG_CALL pg_hogg_mark_corrupt_free(pg_file *file,
+		pg_error *error);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
