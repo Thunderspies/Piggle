@@ -386,12 +386,14 @@ TEST_F(ApiBuilder, RetryAfterPartialStagingWriteAcrossVolumes)
 	EXPECT_EQ(0, WEXITSTATUS(status));
 }
 
-static void interrupted_large_header_fold(bool stored)
+static void interrupted_large_header_fold(bool stored,
+	size_t seed_header_size = 0)
 {
 	/* An RFC 1950 stream containing an uncompressed block for "abc". */
 	const unsigned char encoded[] = {0x78, 0x01, 0x01, 0x03, 0x00, 0xfc,
 		0xff, 'a', 'b', 'c', 0x02, 0x4d, 0x01, 0x27};
-	const std::string header(65536, 'H');
+	const std::string seed_header(seed_header_size, 'K');
+	const std::string header(seed_header.empty() ? 65536 : 4096, 'H');
 	const char old_header[] = {'P', '\0', 'X'};
 	pg_context *context = NULL;
 	pg_archive_builder *builder = NULL;
@@ -416,9 +418,22 @@ static void interrupted_large_header_fold(bool stored)
 	pg_source_options writable = {PG_HOGG10, PG_WRITE, 0};
 	EXPECT_STATUS(pg_source_open(context, "base", &writable, &source,
 			&error), PG_OK);
+	if (!seed_header.empty()) {
+		pg_file *file = NULL;
+		pg_metadata_options metadata = {PG_METADATA_HEADER, 0,
+			seed_header.data(), seed_header.size()};
+
+		EXPECT_STATUS(pg_source_find(source, "keep", &file, &error),
+			PG_OK);
+		EXPECT_STATUS(pg_file_update_metadata(file, &metadata, &error),
+			PG_OK);
+		EXPECT_STATUS(pg_file_close(&file, &error), PG_OK);
+	}
 	EXPECT_STATUS(pg_source_write_all(source, "journal", "live", 4,
 			NULL, &error), PG_OK);
 	EXPECT_STATUS(pg_source_close(&source, &error), PG_OK);
+	uintmax_t original_size = std::filesystem::file_size("base");
+
 	for (int mode = 13; mode <= 15; mode++) {
 		SCOPED_TRACE(mode);
 		std::filesystem::copy_file("base", "fold",
@@ -470,19 +485,49 @@ static void interrupted_large_header_fold(bool stored)
 		ASSERT_EQ(0, WEXITSTATUS(status));
 		EXPECT_STATUS(
 			pg_source_recover(context, "fold", &error), PG_OK);
+		bool published = mode == 15;
+
+		if (!seed_header.empty()) {
+			/* The fold fits inside the existing file. Only the
+			 * final commit may append the entry payload.
+			 */
+			uintmax_t appended = published ? sizeof(encoded) : 0;
+
+			EXPECT_LE(std::filesystem::file_size("fold"),
+				original_size + appended);
+		}
 		EXPECT_STATUS(pg_source_open(context, "fold", NULL, &source,
 				&error), PG_OK);
 		EXPECT_STATUS(pg_source_validate(source, &error), PG_OK);
 		for (const char *name : {"keep", "journal"}) {
 			char bytes[4];
 			size_t count;
-			EXPECT_STATUS(pg_source_read_all(source, name, bytes,
+			pg_reader *reader = NULL;
+
+			EXPECT_STATUS(pg_reader_open_source(source, name,
+					PG_READ_LOGICAL_PAYLOAD, &reader,
+					&error), PG_OK);
+			EXPECT_STATUS(pg_reader_read(reader, bytes,
 					sizeof(bytes), &count, &error), PG_OK);
+			ASSERT_EQ(sizeof(bytes), count);
 			EXPECT_EQ(0, memcmp(bytes,
 				!strcmp(name, "keep") ? "safe" : "live", 4));
+			EXPECT_STATUS(pg_reader_close(&reader, &error), PG_OK);
 		}
-		bool published = mode == 15;
 		pg_file *file = NULL;
+		if (!seed_header.empty()) {
+			pg_file_info info;
+
+			EXPECT_STATUS(pg_source_find(source, "keep", &file,
+					&error), PG_OK);
+			EXPECT_STATUS(pg_file_inspect(file, &info, &error),
+				PG_OK);
+			ASSERT_EQ(seed_header.size(), info.cached_header_size);
+			ASSERT_NE(nullptr, info.cached_header);
+			EXPECT_EQ(0, memcmp(seed_header.data(),
+				info.cached_header, seed_header.size()));
+			EXPECT_STATUS(pg_file_close(&file, &error), PG_OK);
+		}
 		EXPECT_STATUS(pg_source_find(source, "new", &file, &error),
 			published || stored ? PG_OK : PG_NOT_FOUND);
 		if (file) {
@@ -539,6 +584,11 @@ TEST_F(ApiBuilder, InterruptedLargeHeaderFold)
 TEST_F(ApiBuilder, InterruptedStoredReplacementWithLargeHeader)
 {
 	interrupted_large_header_fold(true);
+}
+
+TEST_F(ApiBuilder, RecoverFoldIntoExistingDataListSpace)
+{
+	interrupted_large_header_fold(true, 65536);
 }
 
 #endif
