@@ -5,6 +5,9 @@ add_library(piggle
 	entries.cpp
 	file.cpp
 	header_cache.cpp
+	hogg_batch.cpp
+	hogg_redo.cpp
+	hogg_scan.cpp
 	io.cpp
 	lease.cpp
 	managed.cpp

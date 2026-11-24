@@ -246,6 +246,7 @@ PG_API pg_status PG_CALL pg_writer_write(
  * decode, hash and encode; stored writers copy supplied bytes and metadata.
  * Source/native writer: publish replacement. Archive entry writer: install
  * one private staged entry without publishing an archive.
+ * HOGG batch writer: seal staged bytes for the later batch commit.
  * Empty files valid. Accepted finish is one-shot; any outcome makes writer
  * close-only. Failure before publication preserves old logical content.
  * Keep writer until close; inspect status and error on failure.

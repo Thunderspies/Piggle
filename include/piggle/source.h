@@ -234,8 +234,9 @@ PG_API pg_status PG_CALL pg_source_validate(
 		pg_error *error);
 
 /* Explicit HOGG redo recovery, including after open failed. Requires native
- * write access. Validate profile, replay idempotently, flush/clear journal,
- * rescan and publish an already-open source. Attached source control thread
+ * write access. Replay a committed batch sidecar or legacy journal
+ * idempotently, flush and retire it, and refresh an already-open source.
+ * Attached source control thread
  * required; an active staged writer -> BUSY. Idle readers may remain open.
  * Recovery serializes with read operations. Unknown profile
  * -> UNSUPPORTED, malformed -> CORRUPT, no guessed repair. Result required

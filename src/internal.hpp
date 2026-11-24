@@ -387,6 +387,12 @@ void pg_source_hogg_cache_clear(pg_source *source);
 pg_status pg_source_record_find(pg_source *source, const char *name,
 	pg_source_record **out);
 
+pg_status pg_normalize_owned(pg_context *context, const char *name,
+	char **out);
+char *pg_display_owned(const char *name);
+pg_status pg_stored_options_check(const pg_stored_write_options *stored,
+	uint32_t format, uint32_t checksum_domain, bool deferred_header);
+
 pg_status pg_source_records_scope(pg_source *source, const char *prefix,
 		pg_source_record ***out, size_t *count);
 
@@ -708,7 +714,8 @@ pg_status pg_session_publication_prepare(pg_archive_builder *builder,
 enum pg_writer_kind {
 	PG_WRITER_BUILDER = 1,
 	PG_WRITER_NATIVE = 2,
-	PG_WRITER_SOURCE_ARCHIVE = 3
+	PG_WRITER_SOURCE_ARCHIVE = 3,
+	PG_WRITER_HOGG_BATCH = 4
 };
 
 enum pg_writer_state {
@@ -717,8 +724,11 @@ enum pg_writer_state {
 	PG_WRITER_FINISHED
 };
 
+struct pg_hogg_batch;
+
 struct pg_writer {
 	pg_archive_builder *builder;
+	pg_hogg_batch *hogg_batch;
 	pg_builder_entry *pending_entry;
 	pg_context *context;
 	pg_source *source;
@@ -761,7 +771,12 @@ pg_status pg_unpack_cursor(pg_cursor *cursor, pg_context *context,
 		const char *native_directory, uint32_t flags,
 		pg_error *error);
 
-pg_status pg_source_hogg_delete(pg_file *file, pg_error *error);
+pg_status pg_hogg_batch_write(pg_writer *writer, const void *buffer,
+	size_t size, size_t *bytes, pg_error *error);
+pg_status pg_hogg_batch_finish_writer(pg_writer *writer, pg_error *error);
+void pg_hogg_batch_close_writer(pg_writer *writer);
+
+pg_status pg_source_hogg_delete(pg_file *file, int keep_ea, pg_error *error);
 pg_status pg_source_pigg_delete(pg_file *file, pg_error *error);
 pg_status pg_source_archive_finish(pg_writer *writer, pg_error *error);
 struct pg_metadata_options;

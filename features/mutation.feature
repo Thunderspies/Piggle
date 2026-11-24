@@ -124,3 +124,25 @@ Feature: Physical deletion and format-aware archive editing
     When I recover the archive with no staged writer
     Then recovery completes while the reader handle remains open
     And the old reader reports stale for the externally changed archive
+
+  @EDIT-016
+  Scenario: Apply a prepared donor HOGG as one batch
+    Given a destination HOGG and a donor with prepared stored entries
+    When I apply the donor addition, replacement and removal as one batch
+    Then reopening the destination shows the exact donor bytes and headers
+    And the batch removes the old entry and preserves the unrelated entry
+
+  @EDIT-017
+  Scenario: Check damage and salvage the remaining entries
+    Given a HOGG has a damaged named payload beside two sound entries
+    When I check the damaged HOGG
+    Then the check identifies the damaged named entry
+    When I salvage verified entries to a separate HOGG
+    Then the output contains both sound entries
+    And the damaged original remains byte for byte intact
+
+  @EDIT-020
+  Scenario: Commit a named HOGG batch with stored headers
+    Given a HOGG archive for a named batch
+    When I commit the named HOGG edits with stored headers
+    Then the named batch addition, removal and cached headers are visible

@@ -1,5 +1,6 @@
 #include <piggle/piggle.h>
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,9 +20,33 @@ static void usage(FILE *stream)
 		" [--file NAME]...\n"
 		"  piggle replace ARCHIVE NAME INPUT\n"
 		"  piggle verify ARCHIVE\n"
+		"  piggle check ARCHIVE [--checksum-domain logical|stored]\n"
+		"  piggle salvage ARCHIVE OUTPUT"
+		" [--checksum-domain logical|stored]\n"
+		"  piggle recover ARCHIVE\n"
+		"  piggle mark-free ARCHIVE NAME"
+		" [--checksum-domain logical|stored]\n"
 		"  piggle --version\n"
 		"FORMAT is pigg2 or hogg10. DIRECTORY must exist.\n"
 		"Without --file, extract exports every visible file.\n");
+}
+
+static int checksum_option(int argc, char **argv, int required,
+	uint32_t *domain)
+{
+	if (argc == required)
+		return 1;
+	if (argc != required + 2 || strcmp(argv[required], "--checksum-domain"))
+		return 0;
+	const char *value = argv[required + 1];
+
+	if (!strcmp(value, "logical"))
+		*domain = PG_CHECKSUM_LOGICAL;
+	else if (!strcmp(value, "stored"))
+		*domain = PG_CHECKSUM_STORED;
+	else
+		return 0;
+	return 1;
 }
 
 static int extract_options(int argc, char **argv, uint32_t *flags,
@@ -124,6 +149,104 @@ static void report(const char *action, pg_status status,
 			(int)status);
 }
 
+static const char *hogg_status(pg_status status)
+{
+	switch (status) {
+	case PG_OK:
+		return "ok";
+	case PG_NOT_FOUND:
+		return "absent";
+	case PG_CORRUPT:
+		return "corrupt";
+	case PG_CHECKSUM:
+		return "checksum mismatch";
+	case PG_NO_CHECKSUM:
+		return "no checksum";
+	case PG_RECOVERY_REQUIRED:
+		return "recovery required";
+	case PG_UNSUPPORTED:
+		return "unsupported";
+	default:
+		return "error";
+	}
+}
+
+static pg_status PG_CALL show_hogg_candidate(void *state,
+	const pg_hogg_candidate *candidate)
+{
+	if ((candidate->name_status == PG_OK ||
+			candidate->name_status == PG_NOT_FOUND) &&
+		(candidate->header_status == PG_OK ||
+			candidate->header_status == PG_NOT_FOUND) &&
+		candidate->payload_status == PG_OK)
+		return PG_OK;
+	if (state)
+		*(int *)state = 1;
+	const char *view = candidate->view == PG_HOGG_REDO
+		? "redo" : "current";
+	const char *name = candidate->record.name
+		? candidate->record.name : "(unnamed)";
+	int printed = fprintf(stderr, "piggle: %s slot %" PRIu32 " %s"
+		" (name %s, header %s, payload %s)\n", view, candidate->slot,
+		name, hogg_status(candidate->name_status),
+		hogg_status(candidate->header_status),
+		hogg_status(candidate->payload_status));
+
+	return printed < 0 ? PG_IO : PG_OK;
+}
+
+static pg_status inspect_hogg(pg_context *context, const char *archive,
+	const char *output, uint32_t domain, int *findings, pg_error *error)
+{
+	pg_hogg_report summary = {};
+	pg_status status;
+
+	if (output) {
+		status = pg_hogg_salvage(context, archive, output, domain,
+			show_hogg_candidate, NULL, &summary, error);
+		if (status == PG_OK || status == PG_PARTIAL ||
+			status == PG_COMMITTED)
+			printf("Salvage wrote %s, saving %" PRIu64
+				" entries and omitting %" PRIu64 "\n",
+				output, summary.saved, summary.omitted);
+	} else {
+		status = pg_hogg_check(context, archive, domain,
+			show_hogg_candidate, findings, &summary, error);
+		*findings = *findings || summary.current_status != PG_OK ||
+			summary.redo_status != PG_NOT_FOUND ||
+			summary.damaged || summary.unverified ||
+			summary.missing_headers;
+	}
+	if (status == PG_OK || status == PG_PARTIAL || status == PG_COMMITTED)
+		printf("Current view %s, redo view %s, %" PRIu64 " verified, %"
+			PRIu64 " damaged, %" PRIu64 " unverified, %" PRIu64
+			" unnamed, %" PRIu64 " unavailable headers\n",
+			hogg_status(summary.current_status),
+			hogg_status(summary.redo_status),
+			summary.verified, summary.damaged, summary.unverified,
+			summary.unnamed, summary.missing_headers);
+	return status;
+}
+
+static pg_status mark_free(pg_source *source, const char *name, pg_error *error)
+{
+	pg_file *file = NULL;
+	pg_status status = pg_source_find(source, name, &file, error);
+
+	if (status == PG_OK)
+		status = pg_hogg_mark_corrupt_free(file, error);
+	pg_error close_error;
+	pg_status closed = pg_file_close(&file, &close_error);
+
+	if (status == PG_OK && closed != PG_OK) {
+		status = PG_COMMITTED;
+		*error = close_error;
+		error->status = status;
+		error->cause = closed;
+	}
+	return status;
+}
+
 static pg_status list_files(pg_source *source, const char *prefix,
 		pg_error *error)
 {
@@ -202,7 +325,9 @@ static pg_status create_archive(pg_context *context, int argc,
 static int run(int argc, char **argv)
 {
 	uint32_t extract_flags = 0;
+	uint32_t checksum_domain = PG_CHECKSUM_LOGICAL;
 	int extract_count = 0;
+	int findings = 0;
 	if (argc == 2 && (!strcmp(argv[1], "--help") ||
 		!strcmp(argv[1], "help"))) {
 		usage(stdout);
@@ -223,11 +348,21 @@ static int run(int argc, char **argv)
 				&extract_flags, &extract_count))) ||
 		(!strcmp(argv[1], "replace") && argc != 5) ||
 		(!strcmp(argv[1], "verify") && argc != 3) ||
+		(!strcmp(argv[1], "recover") && argc != 3) ||
+		(!strcmp(argv[1], "check") &&
+			!checksum_option(argc, argv, 3, &checksum_domain)) ||
+		((!strcmp(argv[1], "salvage") ||
+			!strcmp(argv[1], "mark-free")) &&
+			!checksum_option(argc, argv, 4, &checksum_domain)) ||
 		(strcmp(argv[1], "list") &&
 			strcmp(argv[1], "create") &&
 			strcmp(argv[1], "extract") &&
 			strcmp(argv[1], "replace") &&
-			strcmp(argv[1], "verify"))) {
+			strcmp(argv[1], "verify") &&
+			strcmp(argv[1], "check") &&
+			strcmp(argv[1], "salvage") &&
+			strcmp(argv[1], "recover") &&
+			strcmp(argv[1], "mark-free"))) {
 		usage(stderr);
 		return 2;
 	}
@@ -242,11 +377,21 @@ static int run(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "create")) {
 		status = create_archive(context, argc, argv, &error);
+	} else if (!strcmp(argv[1], "recover")) {
+		status = pg_source_recover(context, argv[2], &error);
+	} else if (!strcmp(argv[1], "check") || !strcmp(argv[1], "salvage")) {
+		const char *output =
+			!strcmp(argv[1], "salvage") ? argv[3] : NULL;
+
+		status = inspect_hogg(context, argv[2], output, checksum_domain,
+			&findings, &error);
 	} else {
 		pg_source_options options = { PG_AUTO, PG_READ,
 			PG_CHECKSUM_LOGICAL };
 		if (!strcmp(argv[1], "replace"))
 			options.access = PG_WRITE;
+		if (!strcmp(argv[1], "mark-free"))
+			options = {PG_HOGG10, PG_WRITE, checksum_domain};
 		status = pg_source_open(context, argv[2], &options,
 			&source, &error);
 		if (status == PG_OK && !strcmp(argv[1], "list"))
@@ -258,6 +403,8 @@ static int run(int argc, char **argv)
 		} else if (status == PG_OK && !strcmp(argv[1], "replace")) {
 			status = pg_source_import(source, argv[3], argv[4],
 				PG_COMPRESS_AUTO, &error);
+		} else if (status == PG_OK && !strcmp(argv[1], "mark-free")) {
+			status = mark_free(source, argv[3], &error);
 		} else if (status == PG_OK) {
 			status = pg_source_validate(source, &error);
 		}
@@ -277,7 +424,7 @@ static int run(int argc, char **argv)
 		if (status == PG_OK)
 			status = close_status;
 	}
-	return status == PG_OK ? EXIT_SUCCESS : EXIT_FAILURE;
+	return status == PG_OK && !findings ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 #if defined(_WIN32)

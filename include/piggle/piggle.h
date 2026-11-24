@@ -8,4 +8,5 @@
 #include <piggle/change.h>
 #include <piggle/entries.h>
 #include <piggle/header_cache.h>
+#include <piggle/hogg.h>
 #endif

@@ -578,6 +578,19 @@ transaction order above.
   payload, publish its file/EA record with ADD or UPDATE, then commit
   DATALISTFLUSH before reusing its journal area.
 
+### Piggle batch publication
+
+The v10 operation journal records one replay action. Piggle batches use a
+temporary sibling `<archive>.piggle-redo` to replay a complete metadata
+image across many physical edits. Piggle flushes staged payloads, durably
+selects the sidecar, installs and synchronizes the final v10 metadata, then
+marks the redo applied and retires the sidecar. The published archive uses
+the same v10 header, records and journals described here.
+
+Keep the archive and sidecar together if publication was interrupted. Let
+Piggle finish recovery before opening the archive in a legacy reader or
+any other tool that accesses its native bytes directly.
+
 ## Validation and error classification
 
 A robust implementation should distinguish these outcomes:

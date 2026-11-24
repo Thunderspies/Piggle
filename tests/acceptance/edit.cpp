@@ -842,4 +842,290 @@ THEN("^the old reader reports stale for the externally changed a"
 	EXPECT_EQ(w.count, 0u);
 }
 
+static uint32_t archive_slot(World &w, const char *name)
+{
+	pg_file_info info = {};
+
+	w.select(name, false);
+	expect_status(pg_file_inspect(w.file, &info, &w.error), PG_OK, w.error);
+	EXPECT_LE(info.archive_record, UINT32_MAX);
+	return (uint32_t)info.archive_record;
+}
+
+GIVEN("^a destination HOGG and a donor with prepared stored entries$")
+{
+	World &w = world();
+
+	w.archive("archive", {{"keep", "unchanged"}, {"replace", "old"},
+		{"remove", "obsolete"}}, PG_HOGG10);
+	w.paths["donor"] = "donor.hogg";
+	w.formats["donor"] = PG_HOGG10;
+	expect_status(pg_archive_builder_create(w.context, "donor.hogg",
+			PG_HOGG10, 0, &w.builder, &w.error), PG_OK, w.error);
+	w.payloads.emplace_back("raw\0bytes", 9);
+	w.previous.assign("raw\0cache", 9);
+	pg_entry_options raw = {};
+
+	raw.compression = PG_COMPRESS_NEVER;
+	raw.cached_header = w.previous.data();
+	raw.cached_header_size = w.previous.size();
+	expect_status(pg_archive_builder_write_all(w.builder, "add",
+			w.payloads[0].data(), w.payloads[0].size(),
+			&raw, &w.error), PG_OK, w.error);
+	const unsigned char logical[] = "prepared\0payload";
+	unsigned char encoded[128];
+	size_t size = sizeof(encoded);
+
+	ASSERT_EQ(Z_OK, zng_compress2(encoded, &size, logical,
+			sizeof(logical) - 1, 0));
+	w.payloads.emplace_back(reinterpret_cast<const char *>(encoded), size);
+	w.expected.assign(4096, 'H');
+	w.expected[1] = '\0';
+	pg_write_options options;
+
+	pg_write_options_init(&options, sizeof(logical) - 1);
+	options.encoding = PG_ZLIB;
+	options.input_size = size;
+	options.entry.compression = PG_COMPRESS_NEVER;
+	options.entry.cached_header = w.expected.data();
+	options.entry.cached_header_size = w.expected.size();
+	expect_status(pg_writer_open_archive_builder(w.builder, "replace",
+			&options, &w.writer, &w.error), PG_OK, w.error);
+	w.write(w.payloads[1]);
+	w.finished();
+	expect_status(pg_archive_builder_finish(w.builder, &w.error),
+		PG_OK, w.error);
+	expect_status(pg_archive_builder_close(&w.builder, &w.error),
+		PG_OK, w.error);
+}
+
+WHEN("^I apply the donor addition, replacement and removal as one batch$")
+{
+	World &w = world();
+	pg_hogg_transfer edits[] = {
+		{PG_HOGG_ADD, 0, 0},
+		{PG_HOGG_REPLACE, archive_slot(w, "replace"), 0},
+		{PG_HOGG_REMOVE, archive_slot(w, "remove"), 0},
+	};
+
+	w.open("donor", PG_READ);
+	expect_status(w.status, PG_OK, w.error);
+	edits[0].donor_slot = archive_slot(w, "add");
+	edits[1].donor_slot = archive_slot(w, "replace");
+	expect_status(pg_file_close(&w.file, &w.error), PG_OK, w.error);
+	expect_status(pg_source_close(&w.sources.at("donor"), &w.error),
+		PG_OK, w.error);
+	expect_status(pg_source_close(&w.sources.at("archive"), &w.error),
+		PG_OK, w.error);
+	expect_status(pg_hogg_batch_apply(w.context,
+			w.paths.at("archive").c_str(),
+			w.paths.at("donor").c_str(), PG_CHECKSUM_LOGICAL,
+			edits, sizeof(edits) / sizeof(*edits), &w.error),
+		PG_OK, w.error);
+}
+
+static void expect_batch_entry(World &w, const char *name, uint32_t encoding,
+	const std::string &payload, const std::string &header)
+{
+	pg_file_info info = {};
+
+	w.select(name, false);
+	expect_status(pg_file_inspect(w.file, &info, &w.error), PG_OK, w.error);
+	EXPECT_EQ(info.encoding, encoding);
+	ASSERT_EQ(info.cached_header_size, header.size());
+	ASSERT_NE(info.cached_header, nullptr);
+	EXPECT_EQ(memcmp(info.cached_header, header.data(), header.size()), 0);
+	expect_status(pg_reader_open(w.file, PG_READ_STORED, &w.reader,
+				&w.error), PG_OK, w.error);
+	EXPECT_EQ(w.chunk(w.reader, payload.size() + 1), payload);
+	expect_status(w.status, PG_OK, w.error);
+	EXPECT_EQ(w.chunk(w.reader, 1), "");
+	expect_status(w.status, PG_END, w.error);
+	expect_status(pg_reader_close(&w.reader, &w.error), PG_OK, w.error);
+}
+
+THEN("^reopening the destination shows the exact donor bytes and headers$")
+{
+	World &w = world();
+
+	w.open("archive", PG_READ);
+	expect_status(w.status, PG_OK, w.error);
+	expect_batch_entry(w, "add", PG_LOGICAL, w.payloads[0], w.previous);
+	expect_batch_entry(w, "replace", PG_ZLIB, w.payloads[1], w.expected);
+}
+
+THEN("^the batch removes the old entry and preserves the unrelated entry$")
+{
+	World &w = world();
+
+	w.list(false);
+	expect_status(w.status, PG_OK, w.error);
+	EXPECT_EQ(w.names,
+		std::vector<std::string>({"add", "keep", "replace"}));
+	w.select("keep", false);
+	EXPECT_EQ(w.read(w.file), "unchanged");
+}
+
+GIVEN("^a HOGG has a damaged named payload beside two sound entries$")
+{
+	World &w = world();
+
+	w.archive("archive", {{"good", "first"}, {"damaged", "damaged"},
+		{"other", "second"}}, PG_HOGG10);
+	uint32_t slot = archive_slot(w, "damaged");
+
+	expect_status(pg_file_close(&w.file, &w.error), PG_OK, w.error);
+	expect_status(pg_source_close(&w.sources.at("archive"), &w.error),
+		PG_OK, w.error);
+	const std::string &path = w.paths.at("archive");
+
+	w.previous = read_native(path);
+	size_t row = 24 + (get_le32(w.previous, 4) >> 16) +
+		(get_le32(w.previous, 20) & 0xffffu) + 32 * (size_t)slot;
+	uint64_t payload = get_le32(w.previous, row) |
+		(uint64_t)get_le32(w.previous, row + 4) << 32;
+
+	ASSERT_LT(payload, w.previous.size());
+	w.previous[(size_t)payload] ^= 1;
+	write_native(path, w.previous);
+}
+
+static pg_status PG_CALL check_damaged_entry(void *state,
+	const pg_hogg_candidate *candidate)
+{
+	World *w = static_cast<World *>(state);
+
+	if (candidate->payload_status == PG_CHECKSUM &&
+		candidate->name_status == PG_OK && candidate->record.name &&
+		!strcmp(candidate->record.name, "damaged"))
+		w->count++;
+	return PG_OK;
+}
+
+WHEN("^I check the damaged HOGG$")
+{
+	World &w = world();
+	pg_hogg_report report = {};
+
+	w.count = 0;
+	expect_status(pg_hogg_check(w.context, w.paths.at("archive").c_str(),
+			PG_CHECKSUM_LOGICAL, check_damaged_entry, &w, &report,
+			&w.error), PG_OK, w.error);
+	EXPECT_EQ(report.verified, 2u);
+	EXPECT_EQ(report.damaged, 1u);
+	EXPECT_EQ(report.unverified, 0u);
+}
+
+THEN("^the check identifies the damaged named entry$")
+{
+	World &w = world();
+
+	EXPECT_EQ(w.count, 1u);
+}
+
+WHEN("^I salvage verified entries to a separate HOGG$")
+{
+	World &w = world();
+	pg_hogg_report report = {};
+
+	w.paths["salvage"] = "salvage.hogg";
+	w.formats["salvage"] = PG_HOGG10;
+	expect_status(pg_hogg_salvage(w.context, w.paths.at("archive").c_str(),
+			"salvage.hogg", PG_CHECKSUM_LOGICAL, nullptr, nullptr,
+			&report, &w.error), PG_PARTIAL, w.error);
+	EXPECT_EQ(report.saved, 2u);
+	EXPECT_EQ(report.omitted, 1u);
+}
+
+THEN("^the output contains both sound entries$")
+{
+	World &w = world();
+
+	w.open("salvage", PG_READ);
+	expect_status(w.status, PG_OK, w.error);
+	w.list(false);
+	expect_status(w.status, PG_OK, w.error);
+	EXPECT_EQ(w.names, std::vector<std::string>({"good", "other"}));
+	w.select("good", false);
+	EXPECT_EQ(w.read(w.file), "first");
+	w.select("other", false);
+	EXPECT_EQ(w.read(w.file), "second");
+}
+
+THEN("^the damaged original remains byte for byte intact$")
+{
+	World &w = world();
+
+	EXPECT_EQ(read_native(w.paths.at("archive")), w.previous);
+}
+
+
+GIVEN("^a HOGG archive for a named batch$")
+{
+	World &w = world();
+
+	w.archive("archive", {{"a", "old"}, {"drop", "deleted"}}, PG_HOGG10);
+	ASSERT_EQ(PG_OK, pg_source_close(&w.sources.at("archive"), &w.error));
+}
+
+WHEN("^I commit the named HOGG edits with stored headers$")
+{
+	World &w = world();
+	pg_hogg_batch *batch = nullptr;
+	pg_writer *writer = nullptr;
+	pg_stored_write_options options[2] = {};
+	size_t bytes = 0;
+
+	for (auto &entry : options) {
+		entry.logical_size = entry.stored_size = 3;
+		entry.encoding = PG_LOGICAL;
+		entry.digest_kind = PG_DIGEST_MD5_32;
+		entry.checksum_domain = PG_CHECKSUM_LOGICAL;
+		entry.cached_header_size = 1;
+	}
+	options[0].cached_header = "n";
+	options[1].cached_header = "a";
+	memcpy(options[0].digest, "\x22\xaf\x64\x5d", 4);
+	memcpy(options[1].digest, "\x90\x01\x50\x98", 4);
+	pg_hogg_named_edit edits[] = {{PG_HOGG_REMOVE, "drop", nullptr},
+		{PG_HOGG_REPLACE, "a", &options[0]},
+		{PG_HOGG_ADD, "b", &options[1]}};
+
+	ASSERT_EQ(PG_OK, pg_hogg_batch_begin_named(w.context,
+		w.paths.at("archive").c_str(), PG_CHECKSUM_LOGICAL, edits,
+		sizeof(edits) / sizeof(edits[0]), &batch, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "new", 3, &bytes, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "abc", 3, &bytes, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_commit(batch, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, &w.error));
+	w.open("archive", PG_READ);
+	expect_status(w.status, PG_OK, w.error);
+}
+
+THEN("^the named batch addition, removal and cached headers are visible$")
+{
+	World &w = world();
+	const char *names[] = {"a", "b"};
+	const char *payloads[] = {"new", "abc"};
+	const char *headers[] = {"n", "a"};
+
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		pg_file_info info = {};
+
+		w.select(names[i], false);
+		EXPECT_EQ(payloads[i], w.read(w.file));
+		ASSERT_EQ(PG_OK, pg_file_inspect(w.file, &info, &w.error));
+		ASSERT_EQ(1u, info.cached_header_size);
+		EXPECT_EQ(0, memcmp(headers[i], info.cached_header, 1));
+	}
+	w.list(false);
+	expect_status(w.status, PG_OK, w.error);
+	EXPECT_EQ(w.names, std::vector<std::string>({"a", "b"}));
+}
 } // namespace

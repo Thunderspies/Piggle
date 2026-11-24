@@ -15,6 +15,18 @@ static off_t marker_offset;
 static int unlinked;
 static int replaced;
 static unsigned marker_count;
+static int redo_selected;
+static int redo_sealed;
+static int redo_partial;
+
+static bool redo_marker(const char *path)
+{
+	static const char suffix[] = ".piggle-redo";
+	size_t length = strlen(path);
+
+	return length >= sizeof(suffix) - 1 &&
+		!strcmp(path + length - sizeof(suffix) + 1, suffix);
+}
 
 extern "C" void pg_test_journal_fault(int mode)
 {
@@ -25,6 +37,9 @@ extern "C" void pg_test_journal_fault(int mode)
 	unlinked = 0;
 	replaced = 0;
 	marker_count = 0;
+	redo_selected = 0;
+	redo_sealed = 0;
+	redo_partial = 0;
 }
 
 extern "C" ssize_t pwrite64(
@@ -38,12 +53,24 @@ extern "C" ssize_t pwrite64(
 	}
 	int marker = size == 4 && data[0] == 5 && data[1] == 172 &&
 		data[2] == 171 && data[3] == 222;
+	bool prefix = !offset && size >= 24 && data[0] == 0x0d &&
+		data[1] == 0xf0 && data[2] == 0xad && data[3] == 0xde;
 
 	if ((fault_mode == 1 && marker) ||
-		(fault_mode == 3 && marker_written)) {
+		(fault_mode == 3 && marker_written) ||
+		(fault_mode == 21 && redo_selected && prefix) ||
+		(fault_mode == 24 && redo_partial)) {
 		fault_mode = 0;
 		errno = EIO;
 		return -1;
+	}
+	if (fault_mode == 24 && redo_selected && prefix) {
+		size_t table = 24 + data[6] + (size_t)data[7] * 256 +
+			data[20] + (size_t)data[21] * 256;
+		size_t amount = table + 14 < size ? table + 14 : size / 2;
+
+		redo_partial = 1;
+		return syscall(SYS_pwrite64, fd, bytes, amount, offset);
 	}
 	ssize_t result = syscall(SYS_pwrite64, fd, bytes, size, offset);
 
@@ -55,6 +82,8 @@ extern "C" ssize_t pwrite64(
 		} else if (marker_written && offset == marker_offset) {
 			marker_cleared = 1;
 		}
+		if (redo_selected && size == 16)
+			redo_sealed = 1;
 	}
 	return result;
 }
@@ -73,10 +102,16 @@ extern "C" int fsync(int fd)
 			_exit(2);
 		_exit(0);
 	}
+	if (fault_mode == 20 && redo_selected) {
+		if (syscall(SYS_fsync, fd))
+			_exit(2);
+		_exit(0);
+	}
 	if ((fault_mode == 2 && marker_written) ||
 		(fault_mode == 4 && marker_cleared) ||
 		(fault_mode == 18 && replaced) ||
-		((fault_mode == 6 || fault_mode == 16) && replaced)) {
+		((fault_mode == 6 || fault_mode == 16) && replaced) ||
+		(fault_mode == 22 && redo_sealed)) {
 		fault_mode = 0;
 		errno = EIO;
 		return -1;
@@ -88,7 +123,8 @@ extern "C" int fsync(int fd)
  * succeeds. */
 extern "C" int unlinkat(int fd, const char *path, int flags)
 {
-	if (fault_mode == 5 && unlinked) {
+	if ((fault_mode == 5 && unlinked) ||
+		(fault_mode == 23 && redo_selected && redo_marker(path))) {
 		fault_mode = 0;
 		errno = EIO;
 		return -1;
@@ -126,13 +162,21 @@ extern "C" int renameat(
 extern "C" int linkat(int from, const char *old_path, int to,
 	const char *new_path, int flags)
 {
+	if (fault_mode == 19 && redo_marker(new_path))
+		_exit(0);
 	if ((fault_mode == 17 || fault_mode == 18) && from != to &&
 		!strcmp(new_path, "output")) {
 		replaced = 1;
 		errno = EXDEV;
 		return -1;
 	}
-	return (int)syscall(SYS_linkat, from, old_path, to, new_path, flags);
+	int result = (int)syscall(SYS_linkat, from, old_path, to, new_path,
+		flags);
+
+	if (fault_mode >= 20 && fault_mode <= 24 && !result &&
+		redo_marker(new_path))
+		redo_selected = 1;
+	return result;
 }
 
 /* Close still consumes the actual descriptor when cleanup reports

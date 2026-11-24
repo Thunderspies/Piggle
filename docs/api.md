@@ -21,9 +21,10 @@ add no classes, overloads, templates, ownership conversions or ABI. Include
 No writer seek, append, partial payload editing, revision history, general
 asset interpretation, game-directory discovery or cross-source transaction is
 promised. Reading exact stored bytes is supported, with validation. Archive
-construction is a transaction on one native destination; editing an existing
-source commits one selected file at a time. Arbitrary custom I/O, allocators
-and format plugins are outside this API.
+construction is a transaction on one native destination. Named writes commit
+one selected file, and a HOGG batch commits a set of physical edits to one
+archive. Arbitrary custom I/O, allocators and format plugins are outside this
+API.
 
 ## Find the right level
 
@@ -41,6 +42,8 @@ and format plugins are outside this API.
 | Refresh known paths | Source/tree `rescan` | Indexed archives and requested loose scopes only |
 | Observe changes | `pg_tree_manage`, `pg_tree_watch`, `pg_tree_poll` | Managed scopes, discovery and open tree readers define coverage |
 | Write or export content | Source/file writer or export helpers | Caller-sized chunks or blocking helpers |
+| Commit stored HOGG edits together | `pg_hogg_batch_apply` | Physical slot plan and staged stored writers |
+| Inspect or salvage a damaged HOGG | `pg_hogg_check` / `pg_hogg_salvage` | Physical scan, record verification and stored reads |
 | Pack or unpack | Source/tree helpers or reader/writer composition | One archive publication or per-file unpack publication |
 | Release a reference | `pg_*_close(&handle, error)` | Synchronous cleanup |
 
@@ -544,13 +547,14 @@ open one explicitly if subsequent lookup or mutation is needed.
 
 Ordinary failure statuses mean no user-file publication by the call.
 `PG_PARTIAL` means some files in a batch were published before a later
-failure. `PG_COMMITTED` means all intended publications occurred before a
+failure or a separate salvage output was published with omissions.
+`PG_COMMITTED` means all intended publications occurred before a
 later failure, such as durability or cleanup. `PG_INDETERMINATE` means the
 outcome cannot be established. `PG_RECOVERY_REQUIRED` means a committed HOGG
 journal must be replayed. For these effect-aware statuses, `pg_error.cause`
 retains the underlying failure. `pg_error.status` always matches the return
-value. An empty successful archive still counts as published; an empty unpack
-publishes nothing. No count or step payload ledger is exposed.
+value. An empty successful archive still counts as published. An empty unpack
+publishes nothing.
 
 Loose/native replacement, new archive, and PIGG edits publish a validated
 staged native file. HOGG edits commit a durable journal frame and replay
@@ -720,6 +724,81 @@ payload growth; header edits retain the payload range through DataList/journal
 publication. PIGG edits clone encoded ranges without recompression. Loose files
 support MTIME and reject HEADER. Old selections remain inspectable but become
 stale for content after a change. Ordinary publication outcome rules apply.
+
+## Atomic stored HOGG batches
+
+`hogg.h` exposes physical HOGG v10 editing and maintenance. To apply a set
+of changes from a prepared donor HOGG, call `pg_hogg_batch_apply` with the
+destination, a separate donor, one checksum domain and the requested edits.
+The edit plan uses pre-batch destination slots for replacements and removals,
+and donor slots for additions and replacements. Piggle checks the rows and
+copies the accepted stored bytes. The caller verifies donor payloads and any
+application-specific metadata before applying them.
+
+For caller-supplied streams, begin with `pg_hogg_batch_begin` and an array
+of `pg_hogg_edit`. Each non-removal edit supplies a `pg_hogg_record` with
+the little-endian file and EA rows, resolved original name and cached header.
+Piggle copies the descriptors and assigns new destination offsets and IDs.
+Additions use spare slots, including slots made free by removals. Repeated
+destination slots are invalid.
+
+Call `pg_hogg_batch_open_writer` for each non-removal edit in order. Write,
+finish and close each writer to seal exactly the declared stored length.
+Closing an unfinished writer permits a retry of that edit. The staged bytes
+remain outside the published metadata until commit. A closed uncommitted
+batch can leave unreferenced bytes in the archive.
+
+`pg_hogg_batch_commit` requires every payload writer to be finished and closed.
+It flushes staged data, selects a durable sibling `<archive>.piggle-redo`,
+installs and synchronizes the final v10 metadata, marks the redo applied,
+then removes the sidecar and synchronizes its parent. The archive remains on
+the same native file. Keep other consumers out during the batch, including
+legacy readers that cannot honor the Piggle writer lease or redo file.
+
+After an accepted commit attempt, close the batch. A durably selected redo
+that still needs application yields `PG_RECOVERY_REQUIRED`. Uncertain redo
+selection yields `PG_INDETERMINATE`. An application followed by a cleanup
+failure yields `PG_COMMITTED`. Keep the archive and sidecar together and
+use `pg_source_recover` to finish an interrupted selection or application.
+
+## HOGG checking and salvage
+
+`pg_hogg_scan_open` pins a regular archive with a lease and uses an explicit
+logical or stored checksum domain. It can open archives that ordinary source
+opening rejects. Enumerate live physical slots with `pg_hogg_scan_next`, or
+select a view and slot with `pg_hogg_scan_record`. Candidate spans borrow
+the scan lifetime. Each candidate reports independent name, cached-header
+and payload range status, so a caller can handle bad entries and keep sound
+payloads for its own work. A name or header status of `PG_NOT_FOUND` denotes
+ordinary absence. A verified record can also be unnamed.
+
+`pg_hogg_scan_verify` checks codecs, declared lengths and available digest
+bytes. `PG_NO_CHECKSUM` means the encoding and length checks passed and the
+archive lacks a digest. `pg_hogg_scan_read_stored` exposes the bounded stored
+range for independent verification. Callers with a trusted manifest can
+match named candidates and verify the payload and header against their
+respective hashes before reusing them.
+
+`pg_hogg_check` verifies available current and pending batch redo views and
+returns counts and view statuses in `pg_hogg_report`. A successful scan
+returns `PG_OK` even when the report contains findings. Optional visitors
+receive each checked candidate and can stop the scan with an error. They
+borrow the metadata only through the call.
+
+`pg_hogg_salvage` prefers valid pending batch redo metadata and otherwise
+uses the current view. It builds a separate HOGG from verified named visible
+entries, preserving their stored bytes and available cached headers. Verified
+payloads can be saved when their headers are unavailable. It reports omissions
+and returns `PG_PARTIAL` when it publishes a usable subset. A clean empty view
+can produce an empty HOGG. Damage with no recoverable named payload returns
+an error before publication. Retain the original for further inspection.
+
+`pg_hogg_mark_corrupt_free` reverifies a captured file under its writable
+HOGG source lease. A confirmed checksum or codec failure frees the file slot
+through the ordinary durable delete journal and retains the EA and payload
+bytes for other references. A healthy record returns `PG_CONFLICT`. A record
+without a checksum returns `PG_NO_CHECKSUM` if encoding and lengths pass.
+Use the archive's actual checksum domain when opening the source.
 
 ## Managed scopes and unknown state
 

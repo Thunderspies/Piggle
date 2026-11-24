@@ -499,7 +499,7 @@ static pg_status pg_decoder_seek(pg_reader *reader, uint64_t offset)
 	return status;
 }
 
-static pg_status pg_normalize_owned(
+pg_status pg_normalize_owned(
 	pg_context *context, const char *name, char **out)
 {
 	size_t required = 0;
@@ -524,7 +524,7 @@ static pg_status pg_normalize_owned(
 	return PG_OK;
 }
 
-static char *pg_display_owned(const char *name)
+char *pg_display_owned(const char *name)
 {
 	char *display = (char *)malloc(strlen(name) + 1);
 	const char *at = name;
@@ -554,7 +554,7 @@ static char *pg_display_owned(const char *name)
 }
 
 static pg_status pg_builder_options_check(
-	pg_archive_builder *builder, const pg_write_options *options)
+	uint32_t format, const pg_write_options *options, bool deferred_header)
 {
 	const pg_entry_options *entry = &options->entry;
 	size_t i;
@@ -573,11 +573,12 @@ static pg_status pg_builder_options_check(
 		entry->cached_header_policy > PG_HEADER_CACHE_EXPLICIT ||
 		(entry->cached_header_policy == PG_HEADER_CACHE_NONE &&
 			entry->cached_header_size) ||
-		(entry->cached_header_size && !entry->cached_header))
+		(entry->cached_header_size && !entry->cached_header &&
+			!deferred_header))
 		return PG_INVALID;
 	if (entry->cached_header_size > UINT32_MAX)
 		return PG_LIMIT;
-	if (builder->format == PG_PIGG2) {
+	if (format == PG_PIGG2) {
 		if (entry->mtime < 0 || entry->mtime > UINT32_MAX ||
 			options->logical_size > UINT32_MAX ||
 			options->input_size > UINT32_MAX)
@@ -624,6 +625,20 @@ static pg_status pg_writer_stored_options(
 	entry->cached_header_size = stored->cached_header_size;
 	entry->cached_header_policy = PG_HEADER_CACHE_EXPLICIT;
 	return PG_OK;
+}
+
+pg_status pg_stored_options_check(const pg_stored_write_options *stored,
+	uint32_t format, uint32_t checksum_domain, bool deferred_header)
+{
+	pg_write_options options = {};
+	pg_status status = pg_writer_stored_options(stored, format,
+		checksum_domain, &options);
+
+	if (status != PG_OK)
+		return status;
+	if (format == PG_HOGG10 && stored->stored_size >= UINT32_MAX)
+		return PG_LIMIT;
+	return pg_builder_options_check(format, &options, deferred_header);
 }
 
 static void pg_writer_release_memory(pg_writer *writer)
@@ -2253,7 +2268,7 @@ PG_API pg_status PG_CALL pg_writer_open_archive_builder(
 		return pg_result(PG_REENTRANT, error);
 	if (builder->live_writers)
 		return pg_result(PG_BUSY, error);
-	status = pg_builder_options_check(builder, options);
+	status = pg_builder_options_check(builder->format, options, false);
 	if (status != PG_OK)
 		return pg_result(status, error);
 	status = pg_normalize_owned(builder->context, name, &canonical);
@@ -2794,6 +2809,8 @@ PG_API pg_status PG_CALL pg_writer_write(pg_writer *writer,
 		return pg_result(PG_INVALID, error);
 	if (!size)
 		return pg_result(PG_OK, error);
+	if (writer->kind == PG_WRITER_HOGG_BATCH)
+		return pg_hogg_batch_write(writer, buffer, size, bytes, error);
 	count = fwrite(buffer, 1, size, writer->input);
 	*bytes = count;
 	writer->accepted += count;
@@ -2825,6 +2842,8 @@ PG_API pg_status PG_CALL pg_writer_finish(
 				return pg_result(status, error);
 		}
 		writer->state = PG_WRITER_CLOSE_ONLY;
+		if (writer->kind == PG_WRITER_HOGG_BATCH)
+			return pg_hogg_batch_finish_writer(writer, error);
 		int native_code = 0;
 		pg_status cause = PG_OK;
 
@@ -2956,6 +2975,8 @@ PG_API pg_status PG_CALL pg_writer_close(
 				closed = -1;
 				code = release_code;
 			}
+		} else if (owned->kind == PG_WRITER_HOGG_BATCH) {
+			pg_hogg_batch_close_writer(owned);
 		} else {
 			owned->builder->live_writers--;
 		}

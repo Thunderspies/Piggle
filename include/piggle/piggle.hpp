@@ -9,4 +9,5 @@
 #include <piggle/change.hpp>
 #include <piggle/entries.hpp>
 #include <piggle/header_cache.hpp>
+#include <piggle/hogg.hpp>
 #endif

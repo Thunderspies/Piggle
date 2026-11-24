@@ -2,6 +2,7 @@
 #include "internal.hpp"
 #include "archive_read.hpp"
 #include "archive_wire.hpp"
+#include "hogg_redo.hpp"
 #include "native_path.hpp"
 
 #include <fcntl.h>
@@ -3268,7 +3269,7 @@ pg_status pg_source_pigg_delete(pg_file *file, pg_error *error)
 }
 
 static pg_status pg_source_hogg_delete_locked(
-	pg_file *file, pg_error *error)
+	pg_file *file, int keep_ea, pg_error *error)
 {
 	pg_source *source = file->source;
 	pg_source_record *record;
@@ -3313,7 +3314,7 @@ static pg_status pg_source_hogg_delete_locked(
 		sizeof(disk_record));
 	if (status != PG_OK)
 		return pg_result(status, error);
-	ea_slot = pg_read_u16(disk_record + 24) == 0xfffe
+	ea_slot = !keep_ea && pg_read_u16(disk_record + 24) == 0xfffe
 		? pg_read_u32(disk_record + 28)
 		: UINT32_MAX;
 	pg_wire_u32(frame, 1);
@@ -4055,13 +4056,13 @@ static void pg_source_mutation_refresh(
 	}
 }
 
-pg_status pg_source_hogg_delete(pg_file *file, pg_error *error)
+pg_status pg_source_hogg_delete(pg_file *file, int keep_ea, pg_error *error)
 {
 	pg_source *source = file->source;
 
 	pg_source_lock(source);
 	source->internal_mutation = 1;
-	pg_status status = pg_source_hogg_delete_locked(file, error);
+	pg_status status = pg_source_hogg_delete_locked(file, keep_ea, error);
 
 	pg_source_mutation_refresh(source, status);
 	source->internal_mutation = 0;
@@ -4325,6 +4326,24 @@ PG_API pg_status PG_CALL pg_source_open(pg_context *context,
 				format = PG_HOGG10;
 			else
 				format = PG_AUTO;
+			if (format != PG_PIGG2 &&
+				(chosen->format == PG_AUTO ||
+					chosen->format == PG_HOGG10)) {
+				pg_hogg_redo redo = {};
+
+				status = pg_hogg_redo_read(native_path, fd,
+					&opened, &redo, &native_code);
+				if (status == PG_OK && (!redo.applied ||
+						chosen->access == PG_WRITE))
+					status = PG_RECOVERY_REQUIRED;
+				free(redo.image);
+				if (status != PG_OK &&
+					status != PG_NOT_FOUND) {
+					close(fd);
+					return pg_native_result(status,
+						native_code, error);
+				}
+			}
 		}
 		if ((chosen->checksum_domain == PG_CHECKSUM_STORED &&
 				format != PG_HOGG10) ||
@@ -5894,6 +5913,37 @@ PG_API pg_status PG_CALL pg_source_recover(
 				fd, &native_code);
 			if (status != PG_OK)
 				goto cleanup_recover;
+		}
+		if (!source || !source->internal_mutation) {
+			status = pg_hogg_redo_recover(native_path, fd,
+				&opened, error);
+			if (status != PG_NOT_FOUND) {
+				if (source && (status == PG_OK ||
+						status == PG_COMMITTED)) {
+					source->recovery_required = 0;
+					pg_status refresh =
+						pg_source_rescan_locked(
+							source, NULL, 1);
+
+					if (refresh != PG_OK)
+						source->recovery_required = 1;
+					if (refresh != PG_OK &&
+						status == PG_OK) {
+						status = pg_result(PG_COMMITTED,
+							error);
+						if (error)
+							error->cause = refresh;
+					}
+				}
+				if (close(fd) && status == PG_OK) {
+					status = pg_native_result(
+						PG_COMMITTED, errno, error);
+					if (error)
+						error->cause = PG_IO;
+				}
+				pg_source_unlock(source);
+				return status;
+			}
 		}
 		file_size = (uint64_t)opened.st_size;
 		status = pg_read_span(

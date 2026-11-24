@@ -129,6 +129,31 @@ zlib-ng's CMake package for consumers. The imported target supplies
 the public include paths and required link dependencies; include
 `<piggle/piggle.h>` from C or `<piggle/piggle.hpp>` from C++.
 
+## Check and salvage HOGG archives
+
+```sh
+piggle check game.hogg
+piggle salvage game.hogg recovered.hogg
+piggle recover game.hogg
+piggle mark-free game.hogg data/bad.bin
+```
+
+`check` reports damaged or unverified entries and pending recovery without
+changing the archive. It exits with status 1 when it finds damage,
+unverified content, or a pending redo. `salvage` writes verified named
+entries to a separate HOGG and reports omissions. A partial salvage also
+exits with status 1 and identifies the published output.
+
+`recover` completes a pending journal or batch redo in place. Keep an archive
+with pending batch recovery beside its `.piggle-redo` file and exclude other
+HOGG tools until recovery finishes. `mark-free` removes the named slot after
+the writable archive confirms a payload checksum or codec error. It leaves
+shared payload bytes and EA records intact.
+
+`check`, `salvage`, and `mark-free` default to logical payload checksums. Add
+`--checksum-domain stored` for archives whose checksums cover the stored
+payload representation. Use the archive's actual profile when freeing a slot.
+
 ## Build and test
 
 The default top-level build includes the command-line tool and tests. Run the

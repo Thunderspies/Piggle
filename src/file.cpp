@@ -371,6 +371,42 @@ static pg_status pg_file_delete_queued(
 	return PG_COMMITTED;
 }
 
+PG_API pg_status PG_CALL pg_hogg_mark_corrupt_free(pg_file *file,
+	pg_error *error)
+{
+	if (!file)
+		return pg_result(PG_INVALID, error);
+	pg_source *source = file->source;
+	pg_context *context = source->context;
+
+	pg_context_lock(context);
+	pg_source_lock(source);
+	auto coordinated = [&]() -> pg_status {
+		if (source->format != PG_HOGG10)
+			return pg_result(PG_UNSUPPORTED, error);
+		if (source->access != PG_WRITE)
+			return pg_result(PG_READ_ONLY, error);
+		if (source->live_writers)
+			return pg_result(PG_BUSY, error);
+		pg_status status = pg_source_control_status(source, 1);
+
+		if (status != PG_OK)
+			return pg_result(status, error);
+		status = pg_file_verify_locked(file, error);
+		if (status == PG_OK)
+			return pg_result(PG_CONFLICT, error);
+		if (status != PG_CORRUPT && status != PG_CHECKSUM)
+			return status;
+		return pg_source_hogg_delete(file, 1, error);
+	};
+	pg_status status = coordinated();
+
+	pg_source_unlock(source);
+	status = pg_file_delete_queued(file, status, error);
+	pg_context_unlock(context);
+	return status;
+}
+
 PG_API pg_status PG_CALL pg_file_delete(pg_file *file, pg_error *error)
 {
 	pg_context *context = file ? file->source->context : NULL;
@@ -394,7 +430,7 @@ PG_API pg_status PG_CALL pg_file_delete(pg_file *file, pg_error *error)
 			return pg_result(PG_READ_ONLY, error);
 		if (file->source->format == PG_HOGG10)
 			return pg_file_delete_queued(file,
-				pg_source_hogg_delete(file, error),
+				pg_source_hogg_delete(file, 0, error),
 				error);
 		if (file->source->format == PG_PIGG2)
 			return pg_file_delete_queued(file,
