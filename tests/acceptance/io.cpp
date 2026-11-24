@@ -1490,3 +1490,118 @@ THEN("^the unrelated HOGG entry retains its original content$")
 	w.select("keep", false);
 	EXPECT_EQ(w.read(w.file), "unchanged");
 }
+
+static std::string growth_header(size_t index)
+{
+	std::string header(4096, '\0');
+	uint32_t value = static_cast<uint32_t>(index) + 1;
+
+	for (char &byte : header) {
+		value ^= value << 13;
+		value ^= value >> 17;
+		value ^= value << 5;
+		byte = static_cast<char>(value);
+	}
+	return header;
+}
+
+GIVEN("^an existing HOGG with room for 64 stored additions$")
+{
+	World &w = world();
+	pg_archive_build_options options = {{PG_HOGG10, 0, 0}, nullptr, 65};
+
+	w.paths["archive"] = "growth.hogg";
+	w.formats["archive"] = PG_HOGG10;
+	expect_status(pg_archive_builder_create_config(w.context,
+			"growth.hogg", &options, &w.builder, &w.error),
+		PG_OK, w.error);
+	expect_status(pg_archive_builder_write_all(w.builder, "keep",
+			"unchanged", 9, nullptr, &w.error), PG_OK, w.error);
+	expect_status(pg_archive_builder_finish(w.builder, &w.error),
+		PG_OK, w.error);
+	expect_status(pg_archive_builder_close(&w.builder, &w.error),
+		PG_OK, w.error);
+	w.open("archive");
+	expect_status(w.status, PG_OK, w.error);
+	w.expected.assign("stored\0payload", 14);
+}
+
+WHEN("^I add 32 stored entries with distinct 4 KiB cached headers$")
+{
+	World &w = world();
+	pg_stored_write_options options = {};
+
+	options.logical_size = w.expected.size();
+	options.stored_size = w.expected.size();
+	options.digest_kind = PG_DIGEST_MD5_32;
+	memcpy(options.digest, stored_update_digest,
+		sizeof(stored_update_digest));
+	for (unsigned i = 0; i < 32; i++) {
+		std::string name = "file/" + std::to_string(w.names.size());
+		std::string header = growth_header(w.names.size());
+
+		SCOPED_TRACE(name);
+		options.cached_header = header.data();
+		options.cached_header_size = header.size();
+		w.status = pg_writer_open_source_stored(w.source(),
+			name.c_str(), &options, &w.writer, &w.error);
+		ASSERT_TRUE(piggle_test::status_result(
+			w.status, PG_OK, w.error));
+		w.write(w.expected);
+		w.finished();
+		w.names.push_back(name);
+	}
+}
+
+THEN("^the HOGG length is at most eight times its compacted size$")
+{
+	World &w = world();
+	pg_source_storage_info storage;
+
+	expect_status(pg_source_storage_inspect(w.source(), &storage, &w.error),
+		PG_OK, w.error);
+	EXPECT_LE(storage.physical_length, 8 * storage.compacted_size);
+}
+
+WHEN("^I reopen the HOGG for another update$")
+{
+	World &w = world();
+
+	expect_status(pg_source_close(&w.sources.at("archive"), &w.error),
+		PG_OK, w.error);
+	w.open("archive");
+	expect_status(w.status, PG_OK, w.error);
+}
+
+THEN("^all stored additions and their headers survive a read-only reopen$")
+{
+	World &w = world();
+
+	expect_status(pg_source_close(&w.sources.at("archive"), &w.error),
+		PG_OK, w.error);
+	w.open("archive", PG_READ);
+	expect_status(w.status, PG_OK, w.error);
+	ASSERT_EQ(w.names.size(), 64u);
+	for (size_t i = 0; i < w.names.size(); i++) {
+		SCOPED_TRACE(w.names[i]);
+		w.select(w.names[i], false);
+		pg_file_info info;
+		std::string header = growth_header(i);
+
+		expect_status(pg_file_inspect(w.file, &info, &w.error),
+			PG_OK, w.error);
+		EXPECT_EQ(info.encoding, PG_LOGICAL);
+		ASSERT_EQ(info.cached_header_size, header.size());
+		ASSERT_NE(info.cached_header, nullptr);
+		EXPECT_EQ(memcmp(info.cached_header, header.data(),
+				header.size()), 0);
+		expect_status(pg_reader_open(w.file, PG_READ_STORED, &w.reader,
+					&w.error), PG_OK, w.error);
+		EXPECT_EQ(w.chunk(w.reader, 64), w.expected);
+		expect_status(w.status, PG_OK, w.error);
+		EXPECT_EQ(w.chunk(w.reader, 1), "");
+		expect_status(w.status, PG_END, w.error);
+		expect_status(pg_reader_close(&w.reader, &w.error),
+			PG_OK, w.error);
+	}
+}

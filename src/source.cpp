@@ -3353,6 +3353,48 @@ static pg_status pg_source_frame_write(void *state, const void *data,
 	return PG_OK;
 }
 
+static uint64_t pg_hogg_fold_offset(const pg_source *source,
+	const uint8_t *current, uint64_t metadata_end, uint64_t size)
+{
+	const pg_hogg_cache *cache = source->hogg_cache;
+	uint64_t file_size = (uint64_t)source->identity.st_size;
+	uint64_t base = pg_read_u64(current);
+	uint64_t base_end = base + pg_read_u32(current + 8);
+	uint64_t left = metadata_end;
+	uint64_t right = file_size;
+
+	/* Protect every live physical span, including unnamed entries
+	 * and payloads that overlap the current DataList.
+	 */
+	for (uint32_t i = 0; i < cache->file_count; i++) {
+		const uint8_t *record = cache->files + 32 * (size_t)i;
+		uint32_t stored = pg_read_u32(record + 8);
+
+		if (!stored || stored == UINT32_MAX)
+			continue;
+		uint64_t begin = pg_read_u64(record);
+		uint64_t end = begin + stored;
+
+		if (begin < base && end > left)
+			left = end < base ? end : base;
+		if (end > base_end && begin < right)
+			right = begin > base_end ? begin : base_end;
+	}
+	/* Use the far edge so the old base rejoins the remaining gap
+	 * after publication. Its bytes stay intact until then.
+	 */
+	if (size <= base - left)
+		return left;
+	if (size <= right - base_end)
+		return right - size;
+	/* Leave room for a larger successor next to the new base.
+	 * Adding spare space is optional near the native offset limit.
+	 */
+	if (size <= (INT64_MAX - file_size) / 3)
+		return file_size + 2 * size;
+	return file_size;
+}
+
 static pg_status pg_source_hogg_fold(pg_source *source,
 	const pg_builder_entry *pending, int new_name, uint32_t *name_id,
 	uint32_t *header_id, pg_error *error)
@@ -3514,7 +3556,7 @@ static pg_status pg_source_hogg_fold(pg_source *source,
 		table + 32 * (uint64_t)dl_file, disk, sizeof(disk));
 	if (status != PG_OK)
 		goto done;
-	offset = (uint64_t)source->identity.st_size;
+	offset = pg_hogg_fold_offset(source, disk, metadata_end, packed_size);
 	status = pg_source_write_span(source->fd, offset, packed,
 		(size_t)packed_size, &native_code);
 	if (status != PG_OK)

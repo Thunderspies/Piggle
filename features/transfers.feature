@@ -209,3 +209,14 @@ Feature: Whole-file sequential transfer and publication
       | addition    | zlib     |
       | replacement | raw      |
       | replacement | zlib     |
+
+  @IO-030
+  Scenario: Repeated stored writes keep HOGG metadata growth bounded
+    Given an existing HOGG with room for 64 stored additions
+    When I add 32 stored entries with distinct 4 KiB cached headers
+    Then the HOGG length is at most eight times its compacted size
+    When I reopen the HOGG for another update
+    And I add 32 stored entries with distinct 4 KiB cached headers
+    Then the HOGG length is at most eight times its compacted size
+    And all stored additions and their headers survive a read-only reopen
+    And the unrelated HOGG entry retains its original content
