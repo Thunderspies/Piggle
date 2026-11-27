@@ -4230,9 +4230,9 @@ extern "C" {
 /* Detect format; index archive names or prepare lazy loose discovery.
  */
 /* Publish source only after complete setup; unwind on failure. */
-PG_API pg_status PG_CALL pg_source_open(pg_context *context,
+static pg_status pg_source_open_impl(pg_context *context,
 	const char *native_path, const pg_source_options *options,
-	pg_source **out, pg_error *error)
+	pg_source **out, pg_error *error, bool allow_session)
 {
 	pg_context_lock(context);
 	auto coordinated = [&]() -> pg_status {
@@ -4380,7 +4380,8 @@ PG_API pg_status PG_CALL pg_source_open(pg_context *context,
 					fd, &native_code);
 				if (status == PG_OK)
 					status = pg_hogg_mutation_guard(
-						native_path, &native_code);
+						native_path, &native_code,
+						allow_session);
 				if (status != PG_OK)
 					goto cleanup;
 			}
@@ -4449,6 +4450,20 @@ PG_API pg_status PG_CALL pg_source_open(pg_context *context,
 
 	pg_context_unlock(context);
 	return status;
+}
+
+PG_API pg_status PG_CALL pg_source_open(pg_context *context,
+	const char *native_path, const pg_source_options *options,
+	pg_source **out, pg_error *error)
+{
+	return pg_source_open_impl(context, native_path, options, out,
+		error, false);
+}
+
+pg_status pg_source_open_hogg_session(pg_context *context, const char *path,
+	const pg_source_options *options, pg_source **out, pg_error *error)
+{
+	return pg_source_open_impl(context, path, options, out, error, true);
 }
 
 /* Validate handle and output slot. */
@@ -5949,6 +5964,9 @@ PG_API pg_status PG_CALL pg_source_recover(
 			}
 			status = pg_hogg_prepared_probe(native_path,
 				&native_code);
+			if (status == PG_NOT_FOUND)
+				status = pg_hogg_session_probe(native_path,
+					&native_code);
 			if (status != PG_NOT_FOUND) {
 				if (status == PG_OK)
 					status = PG_BUSY;

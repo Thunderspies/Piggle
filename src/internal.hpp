@@ -402,7 +402,8 @@ void pg_source_lock(pg_source *source);
 void pg_source_unlock(pg_source *source);
 pg_status pg_native_writer_lease(int fd, int *native_code);
 /* Check archive sidecars after acquiring a native writer lease. */
-pg_status pg_hogg_mutation_guard(const char *path, int *native_code);
+pg_status pg_hogg_mutation_guard(const char *path, int *native_code,
+	bool allow_session = false);
 pg_status pg_native_target_lease(const char *path, int exists, int *out,
 		int *native_code);
 

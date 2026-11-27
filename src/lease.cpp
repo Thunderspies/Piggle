@@ -151,13 +151,16 @@ pg_status pg_native_writer_lease(int fd, int *native_code)
 #endif
 }
 
-pg_status pg_hogg_mutation_guard(const char *path, int *native_code)
+pg_status pg_hogg_mutation_guard(const char *path, int *native_code,
+	bool allow_session)
 {
 	pg_status status = pg_hogg_redo_probe(path, native_code);
 
 	if (status != PG_NOT_FOUND)
 		return status == PG_OK ? PG_RECOVERY_REQUIRED : status;
 	status = pg_hogg_prepared_probe(path, native_code);
+	if (status == PG_NOT_FOUND && !allow_session)
+		status = pg_hogg_session_probe(path, native_code);
 	if (status == PG_NOT_FOUND)
 		return PG_OK;
 	return status == PG_OK ? PG_BUSY : status;

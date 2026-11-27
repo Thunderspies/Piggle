@@ -4,7 +4,11 @@
 #include <piggle/hogg.h>
 #include "internal.hpp"
 
-enum { PG_HOGG_REDO_TOKEN_SIZE = 32 };
+enum {
+	PG_HOGG_REDO_TOKEN_SIZE = 32,
+	PG_HOGG_PREPARE_FILE_OVERHEAD = 168,
+	PG_HOGG_SESSION_FILE_OVERHEAD = 296
+};
 
 struct pg_hogg_redo {
 	uint8_t *image;
@@ -15,6 +19,45 @@ struct pg_hogg_redo {
 /* Presence checks. PG_OK means a named entry exists. */
 pg_status pg_hogg_redo_probe(const char *path, int *native_code);
 pg_status pg_hogg_prepared_probe(const char *path, int *native_code);
+pg_status pg_hogg_session_probe(const char *path, int *native_code);
+
+struct pg_hogg_session {
+	pg_hogg_transaction_id id;
+	uint8_t plan[16];
+	uint64_t original_length;
+	uint64_t length;
+	uint64_t sequence;
+	uint64_t completed;
+	uint64_t partial;
+	uint64_t metadata_capacity;
+	uint64_t metadata_length;
+	uint64_t stamp[4];
+	bool stamp_valid;
+	struct stat marker;
+};
+
+/* Call with a held archive writer lease. */
+pg_status pg_hogg_session_load(const char *path, int fd,
+	const struct stat *identity, const pg_hogg_transaction_id *id,
+	pg_hogg_session *out, int *native_code);
+pg_status pg_hogg_session_create(const char *path, int fd,
+	const struct stat *identity, pg_hogg_session *session,
+	int *native_code);
+pg_status pg_hogg_session_checkpoint(const char *path, int fd,
+	const struct stat *identity, pg_hogg_session *session,
+	const void *metadata, int *native_code);
+pg_status pg_hogg_session_metadata(const char *path,
+	const pg_hogg_session *session, void *buffer, int *native_code);
+pg_status pg_hogg_session_remove(const char *path, int fd,
+	const struct stat *identity, const pg_hogg_transaction_id *id,
+	int *native_code);
+pg_status pg_hogg_session_reap_prepare(const char *path, int fd,
+	const struct stat *identity, const pg_hogg_session *session,
+	int *native_code);
+
+extern "C" pg_status pg_source_open_hogg_session(
+	pg_context *context, const char *path,
+	const pg_source_options *options, pg_source **out, pg_error *error);
 
 /* Read and validate the selected sibling redo file for this archive.
  * A missing redo file returns PG_NOT_FOUND. PG_OK transfers the image.

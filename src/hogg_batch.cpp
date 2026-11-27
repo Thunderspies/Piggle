@@ -14,6 +14,9 @@ struct pg_hogg_range {
 struct pg_hogg_batch_payload {
 	uint64_t offset;
 	uint32_t size;
+	uint32_t frame_header;
+	uint32_t header_size;
+	size_t checkpoint_header;
 };
 
 struct pg_hogg_batch {
@@ -23,13 +26,29 @@ struct pg_hogg_batch {
 	uint8_t *data;
 	uint32_t data_size;
 	uint64_t data_offset;
+	uint64_t payload_end;
+	uint64_t final_length;
+	uint64_t original_length;
+	uint64_t original_table;
+	uint64_t original_offset;
+	uint32_t original_files;
+	uint32_t original_data_file;
+	uint32_t original_slot;
+	uint32_t original_size;
 	uint64_t staged_length;
 	pg_hogg_range *moves;
 	size_t move_count;
 	pg_hogg_batch_payload *payloads;
+	uint8_t *headers;
+	size_t headers_size;
+	size_t header_progress;
 	size_t count;
 	size_t next;
-	int live_writer;
+	uint64_t partial;
+	pg_hogg_session session;
+	bool persistent;
+	bool header_ready;
+	pg_writer *live_writer;
 	int finished;
 };
 
@@ -49,8 +68,13 @@ struct pg_hogg_batch_base {
 	uint8_t *actions;
 	pg_pool_value *slots;
 	uint32_t slot_count;
+	uint8_t *slot_used;
+	uint32_t next_value;
 	uint32_t *references;
 	uint8_t *edited;
+	pg_hogg_range *gaps;
+	size_t gap_count;
+	size_t next_gap;
 };
 
 static uint8_t *pg_batch_file(uint8_t *image,
@@ -116,10 +140,10 @@ static pg_status pg_batch_apply_actions(pg_hogg_batch_base *base,
 	return PG_OK;
 }
 
-static pg_status pg_batch_load(pg_source *source, pg_hogg_batch_base *base)
+static pg_status pg_batch_load(pg_source *source, uint64_t size,
+	pg_hogg_batch_base *base)
 {
 	uint8_t header[24];
-	uint64_t size = (uint64_t)source->identity.st_size;
 	pg_status status = pg_read_span(source->fd, size, 0, header,
 		sizeof(header));
 
@@ -190,8 +214,7 @@ static pg_status pg_batch_validate_input(pg_context *context,
 			!pg_read_u32(record->file + 8)) ||
 		(pg_read_u32(record->ea) != UINT32_MAX) != !!record->name ||
 		(pg_read_u32(record->ea + 4) != UINT32_MAX) !=
-			!!record->cached_header_size ||
-		(record->cached_header_size && !record->cached_header))
+			!!record->cached_header_size)
 		return PG_INVALID;
 	if (!record->name)
 		return PG_OK;
@@ -243,6 +266,38 @@ static pg_status pg_batch_capacity(uint32_t old, uint64_t needed,
 			capacity = limit;
 	}
 	*out = (uint32_t)capacity;
+	return PG_OK;
+}
+
+static void pg_batch_mark_values(pg_hogg_batch_base *base, const uint8_t *ea)
+{
+	for (size_t i = 0; i < 2; i++) {
+		uint32_t id = pg_read_u32(ea + 4 * i);
+
+		if (id < base->slot_count)
+			base->slot_used[id] = 1;
+	}
+}
+
+static pg_status pg_batch_reuse_values(pg_hogg_batch_base *base,
+	const uint8_t *data_ea)
+{
+	size_t count = base->slot_count ? base->slot_count : 1;
+
+	base->slot_used = (uint8_t *)calloc(count, 1);
+	if (!base->slot_used)
+		return PG_NOMEM;
+	if (base->layout.data_file != UINT32_MAX)
+		pg_batch_mark_values(base, data_ea);
+	for (uint32_t i = 0; i < base->layout.eas; i++) {
+		const uint8_t *ea = pg_batch_ea(base->image, &base->layout, i);
+
+		if (!(pg_read_u32(ea + 12) & 1))
+			pg_batch_mark_values(base, ea);
+	}
+	for (uint32_t i = 0; i < base->slot_count; i++)
+		if (!base->slot_used[i])
+			base->slots[i] = {};
 	return PG_OK;
 }
 
@@ -313,6 +368,13 @@ static pg_status pg_batch_plan(pg_hogg_batch *batch, pg_hogg_batch_base *base,
 
 		if (status != PG_OK)
 			return status;
+		if (record->cached_header_size && !record->cached_header) {
+			if (batch->headers_size > SIZE_MAX - 16 ||
+				record->cached_header_size >
+					SIZE_MAX - 16 - batch->headers_size)
+				return PG_LIMIT;
+			batch->headers_size += record->cached_header_size + 16;
+		}
 		batch->count++;
 		eas += record->has_ea;
 		new_values += !!record->name + !!record->cached_header_size;
@@ -321,6 +383,12 @@ static pg_status pg_batch_plan(pg_hogg_batch *batch, pg_hogg_batch_base *base,
 		uint8_t *row = pg_batch_ea(base->image, old, i);
 
 		eas += !(pg_read_u32(row + 12) & 1);
+	}
+	if (batch->persistent) {
+		pg_status status = pg_batch_reuse_values(base, data_ea);
+
+		if (status != PG_OK)
+			return status;
 	}
 	/* Ordinary HOGG writers require matching file and EA capacities. */
 	uint32_t old_capacity = old->files > old->eas ? old->files : old->eas;
@@ -354,6 +422,11 @@ static pg_status pg_batch_plan(pg_hogg_batch *batch, pg_hogg_batch_base *base,
 		batch->count ? batch->count : 1, sizeof(*batch->payloads));
 	if (!batch->image || !batch->payloads)
 		return PG_NOMEM;
+	if (batch->headers_size) {
+		batch->headers = (uint8_t *)calloc(1, batch->headers_size);
+		if (!batch->headers)
+			return PG_NOMEM;
+	}
 	memcpy(batch->image, base->image, 24);
 	memcpy(batch->image + layout->table, base->image + old->table,
 		32 * (size_t)old->files);
@@ -385,6 +458,72 @@ static pg_status pg_batch_advance(uint64_t *offset, uint64_t size)
 	return PG_OK;
 }
 
+/* Build the complement of all live original extents, including members
+ * the pending edit will replace or remove. Those remain readable.
+ */
+static pg_status pg_batch_gaps(pg_hogg_batch_base *base, uint64_t size)
+{
+	size_t files = base->layout.files;
+
+	if (files >= SIZE_MAX / sizeof(*base->gaps))
+		return PG_LIMIT;
+	base->gaps = (pg_hogg_range *)calloc(files + 1,
+		sizeof(*base->gaps));
+	if (!base->gaps)
+		return PG_NOMEM;
+	size_t count = 0;
+
+	for (uint32_t i = 0; i < base->layout.files; i++) {
+		const uint8_t *row = pg_batch_file(base->image, &base->layout,
+			i);
+		uint32_t length = pg_read_u32(row + 8);
+		uint64_t offset = pg_read_u64(row);
+
+		if (!length || length == UINT32_MAX)
+			continue;
+		if (offset < base->layout.end || offset > size ||
+			length > size - offset)
+			return PG_CORRUPT;
+		base->gaps[count++] = {offset, offset + length, 0};
+	}
+	qsort(base->gaps, count, sizeof(*base->gaps), pg_batch_range_order);
+	uint64_t cursor = base->layout.end;
+
+	for (size_t i = 0; i < count; i++) {
+		pg_hogg_range occupied = base->gaps[i];
+
+		if (cursor < occupied.begin)
+			base->gaps[base->gap_count++] =
+				{cursor, occupied.begin, 0};
+		if (occupied.end > cursor)
+			cursor = occupied.end;
+	}
+	if (cursor < size)
+		base->gaps[base->gap_count++] = {cursor, size, 0};
+	return PG_OK;
+}
+
+static pg_status pg_batch_reserve(pg_hogg_batch_base *base,
+	uint64_t table_end, uint64_t size, uint64_t *cursor, uint64_t *offset)
+{
+	if (size) {
+		while (base->next_gap < base->gap_count) {
+			auto *gap = &base->gaps[base->next_gap];
+			uint64_t begin = gap->begin < table_end ? table_end :
+				gap->begin;
+
+			if (begin <= gap->end && size <= gap->end - begin) {
+				*offset = begin;
+				gap->begin = begin + size;
+				return PG_OK;
+			}
+			base->next_gap++;
+		}
+	}
+	*offset = *cursor;
+	return pg_batch_advance(cursor, size);
+}
+
 static pg_status pg_batch_relocations(pg_hogg_batch *batch,
 	const pg_hogg_batch_base *base, const pg_hogg_batch_layout *layout,
 	uint64_t *cursor)
@@ -393,9 +532,11 @@ static pg_status pg_batch_relocations(pg_hogg_batch *batch,
 
 	if (old->end == layout->end)
 		return PG_OK;
-	if (old->files > SIZE_MAX / sizeof(*batch->moves))
+	size_t files = old->files;
+
+	if (files > SIZE_MAX / sizeof(*batch->moves))
 		return PG_LIMIT;
-	batch->moves = (pg_hogg_range *)calloc(old->files ? old->files : 1,
+	batch->moves = (pg_hogg_range *)calloc(files ? files : 1,
 		sizeof(*batch->moves));
 	if (!batch->moves)
 		return PG_NOMEM;
@@ -473,7 +614,18 @@ static uint32_t pg_batch_value(pg_hogg_batch_base *base,
 {
 	if (!length)
 		return UINT32_MAX;
-	uint32_t id = base->slot_count++;
+	uint32_t id;
+
+	if (base->slot_used) {
+		while (base->next_value < base->slot_count &&
+			base->slot_used[base->next_value])
+			base->next_value++;
+		id = base->next_value++;
+		if (id == base->slot_count)
+			base->slot_count++;
+	} else {
+		id = base->slot_count++;
+	}
 
 	base->slots[id] = {(void *)data, length};
 	return id;
@@ -503,6 +655,8 @@ static uint32_t pg_batch_free_ea(pg_hogg_batch *batch,
 struct pg_hogg_batch_frame {
 	const pg_pool_value *slots;
 	uint8_t *write_at;
+	pg_hogg_batch *batch;
+	size_t next_header;
 };
 
 static pg_status pg_batch_frame_span(void *state, uint32_t id,
@@ -520,6 +674,25 @@ static pg_status pg_batch_frame_write(void *state, const void *data,
 {
 	pg_hogg_batch_frame *frame = (pg_hogg_batch_frame *)state;
 
+	if (frame->batch->headers) {
+		pg_hogg_batch *batch = frame->batch;
+
+		while (frame->next_header < batch->count &&
+			!batch->payloads[frame->next_header].header_size)
+			frame->next_header++;
+		if (frame->next_header < batch->count) {
+			auto *payload = &batch->payloads[frame->next_header];
+			auto *header = batch->headers +
+				payload->checkpoint_header;
+
+			if (data == header) {
+				size_t offset = frame->write_at - batch->data;
+
+				payload->frame_header = (uint32_t)offset;
+				frame->next_header++;
+			}
+		}
+	}
 	if (size)
 		memcpy(frame->write_at, data, size);
 	frame->write_at += size;
@@ -532,7 +705,7 @@ static pg_status pg_batch_prepare_image(pg_hogg_batch *batch,
 	uint64_t cursor)
 {
 	uint32_t next_file = 0, next_ea = 0;
-	size_t payload = 0;
+	size_t payload = 0, header_frontier = 0;
 
 	if (layout->data_file == UINT32_MAX) {
 		layout->data_file =
@@ -556,12 +729,24 @@ static pg_status pg_batch_prepare_image(pg_hogg_batch *batch,
 		uint32_t size = pg_read_u32(record->file + 8);
 
 		memcpy(file, record->file, 32);
-		pg_wire_u64(file, cursor);
-		batch->payloads[payload++] = {cursor, size};
-		pg_status status = pg_batch_advance(&cursor, size);
+		pg_hogg_batch_payload *planned = &batch->payloads[payload++];
+
+		pg_status status = pg_batch_reserve(base, layout->end, size,
+			&cursor, &planned->offset);
 
 		if (status != PG_OK)
 			return status;
+		pg_wire_u64(file, planned->offset);
+		planned->size = size;
+		const void *cached = record->cached_header;
+
+		if (record->cached_header_size && !cached) {
+			planned->header_size =
+				(uint32_t)record->cached_header_size;
+			planned->checkpoint_header = header_frontier;
+			cached = batch->headers + header_frontier;
+			header_frontier += planned->header_size + (size_t)16;
+		}
 		if (record->has_ea) {
 			uint32_t id = pg_batch_free_ea(batch, layout, &next_ea);
 			uint8_t *ea = pg_batch_ea(batch->image, layout, id);
@@ -573,21 +758,26 @@ static pg_status pg_batch_prepare_image(pg_hogg_batch *batch,
 			pg_wire_u32(ea, pg_batch_value(base, record->name,
 				name_size));
 			pg_wire_u32(ea + 4, pg_batch_value(base,
-				record->cached_header,
+				cached,
 				(uint32_t)record->cached_header_size));
 		}
 	}
-	pg_hogg_batch_frame frame = {base->slots, NULL};
+	pg_hogg_batch_frame frame = {base->slots, NULL, batch, 0};
 	uint64_t size = 0;
 	pg_status status = pg_cache_frame_measure(PG_HEADER_CACHE_HOGG_DATALIST,
 		0, base->slot_count, pg_batch_frame_span, &frame, &size);
 
 	if (status != PG_OK)
 		return status;
-	if (size >= UINT32_MAX || size > SIZE_MAX ||
-		size + PG_HOGG_REDO_TOKEN_SIZE > INT64_MAX - cursor)
+	if (size >= UINT32_MAX || size > SIZE_MAX)
 		return PG_LIMIT;
-	batch->data_offset = cursor;
+	batch->payload_end = cursor;
+	base->next_gap = 0;
+	status = pg_batch_reserve(base, layout->end, size, &cursor,
+		&batch->data_offset);
+	if (status != PG_OK || PG_HOGG_REDO_TOKEN_SIZE > INT64_MAX - cursor)
+		return PG_LIMIT;
+	batch->final_length = cursor;
 	batch->data_size = (uint32_t)size;
 	batch->data = (uint8_t *)malloc((size_t)size);
 	if (!batch->data)
@@ -605,7 +795,7 @@ static pg_status pg_batch_prepare_image(pg_hogg_batch *batch,
 	pg_md5_init(&hash);
 	pg_md5_update(&hash, batch->data, size);
 	pg_md5_finish(&hash, digest);
-	pg_wire_u64(file, cursor);
+	pg_wire_u64(file, batch->data_offset);
 	pg_wire_u32(file + 8, (uint32_t)size);
 	memcpy(file + 16, digest, 4);
 	pg_wire_u16(file + 24, 0xfffe);
@@ -619,12 +809,21 @@ static pg_status pg_batch_prepare(pg_hogg_batch *batch,
 	pg_hogg_batch_base base = {};
 	pg_hogg_batch_layout layout = {};
 	uint8_t data_ea[16] = {};
-	pg_status status = pg_batch_load(batch->source, &base);
+	pg_status status = pg_batch_load(batch->source, batch->original_length,
+		&base);
 
+	if (status == PG_OK) {
+		batch->original_table = base.layout.table;
+		batch->original_files = base.layout.files;
+		batch->original_data_file = base.layout.data_file;
+		batch->original_slot = UINT32_MAX;
+	}
+	if (status == PG_OK && batch->persistent)
+		status = pg_batch_gaps(&base, batch->original_length);
 	if (status == PG_OK)
 		status = pg_batch_plan(batch, &base, edits, count, &layout,
 			data_ea);
-	uint64_t cursor = (uint64_t)batch->source->identity.st_size;
+	uint64_t cursor = batch->original_length;
 
 	if (cursor < layout.end)
 		cursor = layout.end;
@@ -638,16 +837,132 @@ static pg_status pg_batch_prepare(pg_hogg_batch *batch,
 	free(base.image);
 	free(base.references);
 	free(base.edited);
+	free(base.gaps);
+	free(base.slot_used);
 	return status;
 }
 
 static void pg_batch_dispose(pg_hogg_batch *batch)
 {
+	free(batch->headers);
 	free(batch->payloads);
 	free(batch->moves);
 	free(batch->data);
 	free(batch->image);
 	free(batch);
+}
+
+static size_t pg_batch_header_frontier(const pg_hogg_batch *batch,
+	size_t completed)
+{
+	if (!batch->headers)
+		return 0;
+	while (completed) {
+		const auto *payload = &batch->payloads[--completed];
+
+		if (payload->header_size)
+			return payload->checkpoint_header +
+				payload->header_size + 16;
+	}
+	return 0;
+}
+
+static void pg_batch_header_digest(const uint8_t *data, size_t size,
+	uint8_t digest[16])
+{
+	pg_md5 hash;
+
+	pg_md5_init(&hash);
+	pg_md5_update(&hash, data, size);
+	pg_md5_finish(&hash, digest);
+}
+
+static void pg_batch_plan_digest(const pg_hogg_batch *batch, uint8_t *digest)
+{
+	pg_md5 hash;
+	uint8_t domain[4];
+
+	pg_wire_u32(domain, batch->source->checksum_domain);
+	pg_md5_init(&hash);
+	pg_md5_update(&hash, domain, sizeof(domain));
+	pg_md5_update(&hash, batch->image, batch->image_size);
+	pg_md5_update(&hash, batch->data, batch->data_size);
+	pg_md5_finish(&hash, digest);
+}
+
+static pg_status pg_batch_resume(pg_hogg_batch *batch, int *native_code)
+{
+	const pg_hogg_session *session = &batch->session;
+	uint8_t digest[16];
+
+	pg_batch_plan_digest(batch, digest);
+	if (memcmp(digest, session->plan, sizeof(digest)))
+		return PG_CONFLICT;
+	if (session->completed > batch->count ||
+		(session->completed == batch->count && session->partial))
+		return PG_CORRUPT;
+	if (session->completed < batch->count &&
+		session->partial > batch->payloads[session->completed].size)
+		return PG_CORRUPT;
+	if (session->metadata_capacity != batch->headers_size ||
+		session->metadata_length != pg_batch_header_frontier(batch,
+			(size_t)session->completed))
+		return PG_CORRUPT;
+	pg_status status = pg_hogg_session_metadata(batch->source->native_path,
+		session, batch->headers, native_code);
+
+	if (status != PG_OK)
+		return status;
+	uint64_t minimum = batch->original_length;
+
+	for (size_t i = 0; i < session->completed; i++) {
+		uint64_t end = batch->payloads[i].offset +
+			batch->payloads[i].size;
+
+		if (batch->payloads[i].size && end > minimum)
+			minimum = end;
+		const auto *payload = &batch->payloads[i];
+
+		if (payload->header_size) {
+			uint8_t header_digest[16];
+			const uint8_t *data = batch->headers +
+				payload->checkpoint_header;
+
+			pg_batch_header_digest(data, payload->header_size,
+				header_digest);
+			if (memcmp(header_digest, data + payload->header_size,
+					sizeof(header_digest)))
+				return PG_CHECKSUM;
+		}
+	}
+	if (session->partial) {
+		uint64_t end = batch->payloads[session->completed].offset +
+			session->partial;
+
+		if (end > minimum)
+			minimum = end;
+	}
+	if (session->length < minimum ||
+		session->length > batch->payload_end ||
+		batch->staged_length > batch->final_length +
+			PG_HOGG_REDO_TOKEN_SIZE)
+		return PG_STALE;
+	if (batch->staged_length != session->length) {
+		auto *source = batch->source;
+
+		status = pg_hogg_session_reap_prepare(source->native_path,
+			source->fd, &source->identity, session, native_code);
+		if (status == PG_OK)
+			status = pg_native_truncate(source->fd, session->length,
+				native_code);
+		if (status != PG_OK)
+			return status;
+		batch->staged_length = session->length;
+	}
+	batch->next = (size_t)session->completed;
+	batch->partial = session->partial;
+	batch->header_progress = (size_t)session->metadata_length;
+	return PG_OK;
 }
 
 struct pg_hogg_named_target {
@@ -686,7 +1001,7 @@ static pg_status pg_batch_named_record(pg_source *source,
 	const pg_stored_write_options *options = named->options;
 
 	status = pg_stored_options_check(options, source->format,
-		source->checksum_domain, false);
+		source->checksum_domain, true);
 	if (status != PG_OK)
 		return status;
 	if (selected) {
@@ -789,23 +1104,29 @@ static pg_status pg_batch_prepare_named(pg_hogg_batch *batch,
 static pg_status pg_batch_begin(pg_context *context,
 	const char *archive, uint32_t checksum_domain,
 	const pg_hogg_edit *edits, const pg_hogg_named_edit *named,
-	size_t count, pg_hogg_batch **out, pg_error *error)
+	size_t count,
+	const pg_hogg_transaction_id *id, pg_hogg_batch **out,
+	pg_hogg_batch_progress *progress,
+	pg_error *error)
 {
 	if (out)
 		*out = NULL;
 	if (!context || !archive || !*archive || (!edits && !named) ||
-		!count || !out || checksum_domain > PG_CHECKSUM_STORED)
+		!count || !out ||
+		checksum_domain > PG_CHECKSUM_STORED)
 		return pg_result(PG_INVALID, error);
 	if (count > UINT32_MAX / 32)
 		return pg_result(PG_LIMIT, error);
 	pg_source_options options = {PG_HOGG10, PG_WRITE, checksum_domain};
 	pg_source *source = NULL;
-	pg_status status = pg_source_open(context, archive, &options, &source,
-		error);
+	pg_status status = id ? pg_source_open_hogg_session(context, archive,
+		&options, &source, error) : pg_source_open(context, archive,
+		&options, &source, error);
 
 	if (status != PG_OK)
 		return status;
 	pg_hogg_batch *batch = NULL;
+	int native_code = 0;
 
 	if (source->identity.st_nlink != 1) {
 		status = pg_result(PG_CONFLICT, error);
@@ -818,15 +1139,40 @@ static pg_status pg_batch_begin(pg_context *context,
 	}
 	batch->source = source;
 	batch->staged_length = (uint64_t)source->identity.st_size;
-	status = pg_result(named ? pg_batch_prepare_named(batch, named, count) :
-		pg_batch_prepare(batch, edits, count), error);
+	batch->original_length = batch->staged_length;
+	batch->persistent = id != NULL;
+	if (id) {
+		status = pg_hogg_session_load(source->native_path, source->fd,
+			&source->identity, id, &batch->session, &native_code);
+		if (status == PG_OK)
+			batch->original_length = batch->session.original_length;
+		else if (status == PG_NOT_FOUND)
+			status = PG_OK;
+	}
+	if (status == PG_OK)
+		status = named ? pg_batch_prepare_named(batch, named, count) :
+			pg_batch_prepare(batch, edits, count);
+	if (status == PG_OK && id && batch->session.sequence)
+		status = pg_batch_resume(batch, &native_code);
+	else if (status == PG_OK && id) {
+		batch->session.id = *id;
+		batch->session.original_length = batch->original_length;
+		batch->session.length = batch->original_length;
+		batch->session.metadata_capacity = batch->headers_size;
+		pg_batch_plan_digest(batch, batch->session.plan);
+		status = pg_hogg_session_create(source->native_path, source->fd,
+			&source->identity, &batch->session, &native_code);
+	}
 	if (status == PG_OK) {
 		pg_context_lock(context);
 		source->live_writers++;
 		pg_context_unlock(context);
+		if (progress)
+			*progress = {batch->next, batch->partial};
 		*out = batch;
-		return PG_OK;
+		return pg_result(PG_OK, error);
 	}
+	status = pg_native_result(status, native_code, error);
 	pg_batch_dispose(batch);
 done:
 	pg_source_close(&source, NULL);
@@ -839,7 +1185,37 @@ PG_API pg_status PG_CALL pg_hogg_batch_begin(pg_context *context,
 	pg_error *error)
 {
 	return pg_batch_begin(context, archive, checksum_domain, edits, NULL,
-		count, out, error);
+		count, NULL, out, NULL, error);
+}
+
+static pg_status pg_batch_open_session(pg_context *context,
+	const char *archive, uint32_t checksum_domain,
+	const pg_hogg_edit *edits, const pg_hogg_named_edit *named,
+	size_t count,
+	const pg_hogg_transaction_id *id, pg_hogg_batch **out,
+	pg_hogg_batch_progress *progress, pg_error *error)
+{
+	const pg_hogg_transaction_id empty = {};
+
+	if (out)
+		*out = NULL;
+	if (progress)
+		*progress = {};
+	if (!progress || !id || !memcmp(id->bytes, empty.bytes,
+			sizeof(id->bytes)))
+		return pg_result(PG_INVALID, error);
+	return pg_batch_begin(context, archive, checksum_domain, edits, named,
+		count, id, out, progress, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_batch_open_session(pg_context *context,
+	const char *archive, uint32_t checksum_domain,
+	const pg_hogg_edit *edits, size_t count,
+	const pg_hogg_transaction_id *id, pg_hogg_batch **out,
+	pg_hogg_batch_progress *progress, pg_error *error)
+{
+	return pg_batch_open_session(context, archive, checksum_domain, edits,
+		NULL, count, id, out, progress, error);
 }
 
 PG_API pg_status PG_CALL pg_hogg_batch_begin_named(pg_context *context,
@@ -848,7 +1224,37 @@ PG_API pg_status PG_CALL pg_hogg_batch_begin_named(pg_context *context,
 	pg_error *error)
 {
 	return pg_batch_begin(context, archive, checksum_domain, NULL, edits,
-		count, out, error);
+		count, NULL, out, NULL, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_batch_open_named_session(pg_context *context,
+	const char *archive, uint32_t checksum_domain,
+	const pg_hogg_named_edit *edits, size_t count,
+	const pg_hogg_transaction_id *id, pg_hogg_batch **out,
+	pg_hogg_batch_progress *progress, pg_error *error)
+{
+	return pg_batch_open_session(context, archive, checksum_domain, NULL,
+		edits, count, id, out, progress, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_batch_measure(const pg_hogg_batch *batch,
+	pg_hogg_batch_usage *out, pg_error *error)
+{
+	if (out)
+		*out = {};
+	if (!batch || !out)
+		return pg_result(PG_INVALID, error);
+	out->archive_growth = batch->final_length - batch->original_length +
+		PG_HOGG_REDO_TOKEN_SIZE;
+	for (size_t i = 0; i < batch->move_count; i++)
+		out->relocated_bytes += batch->moves[i].end -
+			batch->moves[i].begin;
+	out->metadata_bytes = (uint64_t)batch->image_size +
+		PG_HOGG_PREPARE_FILE_OVERHEAD;
+	if (batch->persistent)
+		out->metadata_bytes += PG_HOGG_SESSION_FILE_OVERHEAD +
+			(uint64_t)batch->headers_size;
+	return pg_result(PG_OK, error);
 }
 
 PG_API pg_status PG_CALL pg_hogg_batch_open_writer(pg_hogg_batch *batch,
@@ -870,7 +1276,8 @@ PG_API pg_status PG_CALL pg_hogg_batch_open_writer(pg_hogg_batch *batch,
 	writer->hogg_batch = batch;
 	writer->kind = PG_WRITER_HOGG_BATCH;
 	writer->options.input_size = batch->payloads[batch->next].size;
-	batch->live_writer = 1;
+	writer->accepted = batch->partial;
+	batch->live_writer = writer;
 	*out = writer;
 	return pg_result(PG_OK, error);
 }
@@ -911,6 +1318,8 @@ pg_status pg_hogg_batch_write(pg_writer *writer, const void *buffer,
 		buffer, size, bytes, &native_code);
 
 	writer->accepted += *bytes;
+	if (batch->persistent)
+		batch->partial = writer->accepted;
 	if (*bytes && offset + *bytes > batch->staged_length)
 		batch->staged_length = offset + *bytes;
 	if (status != PG_OK)
@@ -920,16 +1329,45 @@ pg_status pg_hogg_batch_write(pg_writer *writer, const void *buffer,
 
 pg_status pg_hogg_batch_finish_writer(pg_writer *writer, pg_error *error)
 {
-	if (writer->accepted != writer->options.input_size)
+	pg_hogg_batch *batch = writer->hogg_batch;
+	const auto *payload = &batch->payloads[batch->next];
+
+	if (writer->accepted != writer->options.input_size ||
+		(payload->header_size && !batch->header_ready))
 		return pg_result(PG_INVALID, error);
-	writer->hogg_batch->next++;
+	if (payload->header_size)
+		batch->header_progress = payload->checkpoint_header +
+			payload->header_size + 16;
+	batch->next++;
+	batch->partial = 0;
+	batch->header_ready = false;
 	writer->state = PG_WRITER_FINISHED;
+	return pg_result(PG_OK, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_batch_set_cached_header(pg_hogg_batch *batch,
+	const void *data, size_t size, pg_error *error)
+{
+	if (!batch || batch->finished ||
+		!batch->live_writer || batch->next == batch->count ||
+		batch->live_writer->state != PG_WRITER_ACTIVE ||
+		!data || !size ||
+		size != batch->payloads[batch->next].header_size)
+		return pg_result(PG_INVALID, error);
+	uint8_t *header = batch->headers +
+		batch->payloads[batch->next].checkpoint_header;
+
+	memcpy(header, data, size);
+	if (batch->persistent)
+		pg_batch_header_digest(header, size, header + size);
+	batch->header_ready = true;
 	return pg_result(PG_OK, error);
 }
 
 void pg_hogg_batch_close_writer(pg_writer *writer)
 {
-	writer->hogg_batch->live_writer = 0;
+	writer->hogg_batch->live_writer = NULL;
+	writer->hogg_batch->header_ready = false;
 }
 
 static pg_status pg_batch_stage_metadata(pg_hogg_batch *batch,
@@ -939,6 +1377,28 @@ static pg_status pg_batch_stage_metadata(pg_hogg_batch *batch,
 	uint8_t buffer[65536];
 	size_t written;
 
+	if (batch->headers) {
+		for (size_t i = 0; i < batch->count; i++) {
+			const auto *payload = &batch->payloads[i];
+
+			if (payload->header_size) {
+				const auto *header = batch->headers +
+					payload->checkpoint_header;
+
+				memcpy(batch->data + payload->frame_header,
+					header, payload->header_size);
+			}
+		}
+		uint8_t digest[16];
+		size_t table = 24 + pg_read_u16(batch->image + 6) +
+			pg_read_u16(batch->image + 20);
+		uint32_t slot = pg_read_u32(batch->image + 16);
+
+		pg_batch_header_digest(batch->data, batch->data_size, digest);
+		size_t checksum = table + 32 * (size_t)slot + 16;
+
+		memcpy(batch->image + checksum, digest, 4);
+	}
 	for (size_t i = 0; i < batch->move_count; i++) {
 		const pg_hogg_range *move = batch->moves + i;
 
@@ -947,7 +1407,7 @@ static pg_status pg_batch_stage_metadata(pg_hogg_batch *batch,
 			size_t amount = left < sizeof(buffer)
 				? (size_t)left : sizeof(buffer);
 			pg_status status = pg_read_span(source->fd,
-				(uint64_t)source->identity.st_size,
+				batch->original_length,
 				at, buffer, amount);
 
 			if (status != PG_OK)
@@ -983,11 +1443,126 @@ static pg_status pg_batch_observe(pg_hogg_batch *batch, struct stat *current,
 	return PG_OK;
 }
 
+PG_API pg_status PG_CALL pg_hogg_batch_checkpoint(pg_hogg_batch *batch,
+	pg_error *error)
+{
+	if (!batch || !batch->persistent || batch->finished)
+		return pg_result(PG_INVALID, error);
+	struct stat current;
+	int native_code = 0;
+	pg_status status = pg_batch_observe(batch, &current, &native_code);
+
+	if (status == PG_OK) {
+		pg_source *source = batch->source;
+
+		batch->session.length = batch->staged_length;
+		batch->session.completed = batch->next;
+		batch->session.partial = batch->partial;
+		batch->session.metadata_length = batch->header_progress;
+		status = pg_hogg_session_checkpoint(source->native_path,
+			source->fd, &current, &batch->session, batch->headers,
+			&native_code);
+	}
+	if (status == PG_INDETERMINATE)
+		batch->finished = 1;
+	return pg_native_result(status, native_code, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_batch_restart_entry(pg_hogg_batch *batch,
+	pg_error *error)
+{
+	if (!batch || !batch->persistent || batch->finished ||
+		batch->next == batch->count)
+		return pg_result(PG_INVALID, error);
+	if (batch->live_writer)
+		return pg_result(PG_BUSY, error);
+	batch->partial = 0;
+	batch->header_ready = false;
+	return pg_hogg_batch_checkpoint(batch, error);
+}
+
+static pg_status pg_batch_read(pg_hogg_batch *batch, uint64_t length,
+	uint64_t start, uint64_t size, uint64_t offset, void *buffer,
+	size_t capacity, size_t *bytes, pg_error *error)
+{
+	if (offset > size)
+		return pg_result(PG_INVALID, error);
+	if (offset == size && capacity)
+		return pg_result(PG_END, error);
+	size_t take = size - offset < capacity ? (size_t)(size - offset) :
+		capacity;
+	if (!take)
+		return pg_result(PG_OK, error);
+	pg_status status = pg_read_span(batch->source->fd, length,
+		start + offset, buffer, take);
+
+	if (status == PG_OK)
+		*bytes = take;
+	return pg_result(status, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_batch_read_staged(pg_hogg_batch *batch,
+	size_t payload_index, uint64_t offset, void *buffer, size_t capacity,
+	size_t *bytes, pg_error *error)
+{
+	if (bytes)
+		*bytes = 0;
+	if (!batch || batch->finished || !bytes || (capacity && !buffer))
+		return pg_result(PG_INVALID, error);
+	if (payload_index >= batch->count || payload_index > batch->next)
+		return pg_result(PG_NOT_FOUND, error);
+	const auto *payload = &batch->payloads[payload_index];
+	uint64_t size = payload->size;
+
+	if (payload_index == batch->next) {
+		size = batch->partial;
+		if (!batch->persistent && batch->live_writer &&
+			batch->live_writer->state != PG_WRITER_FINISHED)
+			size = batch->live_writer->accepted;
+	}
+	return pg_batch_read(batch, batch->staged_length, payload->offset,
+		size, offset, buffer, capacity, bytes, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_batch_read_original(pg_hogg_batch *batch,
+	uint32_t slot, uint64_t offset, void *buffer, size_t capacity,
+	size_t *bytes, pg_error *error)
+{
+	if (bytes)
+		*bytes = 0;
+	if (!batch || batch->finished || !bytes || (capacity && !buffer))
+		return pg_result(PG_INVALID, error);
+	if (slot >= batch->original_files ||
+		slot == batch->original_data_file)
+		return pg_result(PG_NOT_FOUND, error);
+	if (batch->original_slot != slot) {
+		uint8_t row[32];
+		pg_status status = pg_read_span(batch->source->fd,
+			batch->original_length,
+			batch->original_table + 32 * (uint64_t)slot,
+			row, sizeof(row));
+
+		if (status != PG_OK)
+			return pg_result(status, error);
+		batch->original_slot = slot;
+		batch->original_offset = pg_read_u64(row);
+		batch->original_size = pg_read_u32(row + 8);
+	}
+	if (batch->original_size == UINT32_MAX)
+		return pg_result(PG_NOT_FOUND, error);
+	return pg_batch_read(batch, batch->original_length,
+		batch->original_offset, batch->original_size, offset, buffer,
+		capacity, bytes, error);
+}
+
 static pg_status pg_batch_publish(pg_hogg_batch *batch,
 	const pg_hogg_transaction_id *id, pg_error *error)
 {
 	if (!batch || batch->finished)
 		return pg_result(PG_INVALID, error);
+	if (batch->persistent && (!id || memcmp(id->bytes,
+			batch->session.id.bytes, sizeof(id->bytes))))
+		return pg_result(PG_CONFLICT, error);
 	if (batch->live_writer)
 		return pg_result(PG_BUSY, error);
 	if (batch->next != batch->count)
@@ -1004,12 +1579,23 @@ static pg_status pg_batch_publish(pg_hogg_batch *batch,
 		return pg_native_result(status, native_code, error);
 	if (fstat(source->fd, &current))
 		return pg_native_result(PG_IO, errno, error);
-	uint64_t end = batch->data_offset + batch->data_size;
+	uint64_t end = batch->final_length;
 
-	if (id)
-		return pg_hogg_prepare_save(source->native_path, source->fd,
-			&current, (uint64_t)source->identity.st_size,
-			batch->image, batch->image_size, end, id, error);
+	if (id) {
+		status = pg_hogg_prepare_save(source->native_path, source->fd,
+			&current, batch->original_length, batch->image,
+			batch->image_size, end, id, error);
+		if (status != PG_OK || !batch->persistent)
+			return status;
+		status = pg_hogg_session_remove(source->native_path, source->fd,
+			&current, id, &native_code);
+		if (status == PG_OK)
+			return pg_result(PG_OK, error);
+		pg_native_result(PG_INDETERMINATE, native_code, error);
+		if (error)
+			error->cause = status;
+		return PG_INDETERMINATE;
+	}
 	return pg_hogg_redo_commit(source->native_path, source->fd, &current,
 		batch->image, batch->image_size, end, error);
 }
@@ -1025,6 +1611,8 @@ PG_API pg_status PG_CALL pg_hogg_batch_prepare(pg_hogg_batch *batch,
 {
 	const pg_hogg_transaction_id empty = {};
 
+	if (!id && batch && batch->persistent)
+		id = &batch->session.id;
 	if (!id || !memcmp(id->bytes, empty.bytes, sizeof(empty.bytes)))
 		return pg_result(PG_INVALID, error);
 	return pg_batch_publish(batch, id, error);
@@ -1035,7 +1623,8 @@ static pg_status pg_batch_reclaim(pg_hogg_batch *batch, pg_error *error)
 	pg_source *source = batch->source;
 	uint64_t original_length = (uint64_t)source->identity.st_size;
 
-	if (batch->finished || batch->staged_length == original_length)
+	if (batch->persistent || batch->finished ||
+		batch->staged_length == original_length)
 		return PG_OK;
 	struct stat current;
 	int native_code = 0;

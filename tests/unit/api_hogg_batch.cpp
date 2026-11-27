@@ -820,6 +820,500 @@ TEST_F(ApiHoggBatch, PartialPreparedPublicationRecoversThroughSourceApi)
 }
 #endif
 
+static pg_hogg_record session_record(const char *name, bool deferred = false)
+{
+	pg_hogg_record entry = {};
+
+	entry.file[8] = 3;
+	memcpy(entry.file + 16, "\x90\x01\x50\x98", 4);
+	entry.file[24] = 0xfe;
+	entry.file[25] = 0xff;
+	if (deferred)
+		entry.cached_header_size = 4;
+	else
+		memset(entry.ea + 4, 0xff, 4);
+	entry.has_ea = 1;
+	entry.name = name;
+	return entry;
+}
+
+TEST_F(ApiHoggBatch, ReadsAcceptedOrdinaryPayloadsInWriterOrder)
+{
+	pg_context *context = NULL;
+	pg_hogg_batch *batch = NULL;
+	pg_writer *writer = NULL;
+	pg_hogg_record a = session_record("keep");
+	pg_hogg_record b = session_record("added");
+	pg_hogg_edit edits[] = {{PG_HOGG_REMOVE, 1, NULL},
+		{PG_HOGG_REPLACE, 0, &a}, {PG_HOGG_ADD, 0, &b}};
+	size_t size = 99;
+	char bytes[3];
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_batch_archive(context, "batch.hogg"));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_begin(context, "batch.hogg",
+		PG_CHECKSUM_LOGICAL, edits, ARRAY_SIZE(edits), &batch, NULL));
+	EXPECT_EQ(PG_OK, pg_hogg_batch_read_staged(batch, 0, 0, NULL, 0,
+		&size, NULL));
+	EXPECT_EQ(0u, size);
+	EXPECT_EQ(PG_END, pg_hogg_batch_read_staged(batch, 0, 0, bytes,
+		sizeof(bytes), &size, NULL));
+	EXPECT_EQ(0u, size);
+	EXPECT_EQ(PG_NOT_FOUND, pg_hogg_batch_read_staged(batch, 1, 0,
+		bytes, sizeof(bytes), &size, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "ab", 2, &size, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_read_staged(batch, 0, 1, bytes,
+		sizeof(bytes), &size, NULL));
+	ASSERT_EQ(1u, size);
+	EXPECT_EQ('b', bytes[0]);
+	EXPECT_EQ(PG_INVALID, pg_hogg_batch_read_staged(batch, 0, 3, bytes,
+		sizeof(bytes), &size, NULL));
+	EXPECT_EQ(0u, size);
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	EXPECT_EQ(PG_END, pg_hogg_batch_read_staged(batch, 0, 0, bytes,
+		sizeof(bytes), &size, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "abc", 3, &size, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_read_staged(batch, 0, 0, bytes,
+		sizeof(bytes), &size, NULL));
+	ASSERT_EQ(sizeof(bytes), size);
+	EXPECT_EQ(0, memcmp(bytes, "abc", sizeof(bytes)));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "a", 1, &size, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_read_staged(batch, 0, 0, bytes,
+		sizeof(bytes), &size, NULL));
+	ASSERT_EQ(sizeof(bytes), size);
+	EXPECT_EQ(0, memcmp(bytes, "abc", sizeof(bytes)));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_read_staged(batch, 1, 0, bytes,
+		sizeof(bytes), &size, NULL));
+	ASSERT_EQ(1u, size);
+	EXPECT_EQ('a', bytes[0]);
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "bc", 2, &size, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	EXPECT_EQ(PG_NOT_FOUND, pg_hogg_batch_read_staged(batch, 2, 0,
+		bytes, sizeof(bytes), &size, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_read_staged(batch, 1, 0, bytes,
+		sizeof(bytes), &size, NULL));
+	ASSERT_EQ(sizeof(bytes), size);
+	EXPECT_EQ(0, memcmp(bytes, "abc", sizeof(bytes)));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_commit(batch, NULL));
+	EXPECT_EQ(PG_INVALID, pg_hogg_batch_read_staged(batch, 0, 0,
+		bytes, sizeof(bytes), &size, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, OrdinaryDeferredHeadersRequiredForFinishedEntries)
+{
+	pg_context *context = NULL;
+	pg_hogg_batch *batch = NULL;
+	pg_writer *writer = NULL;
+	pg_source *source = NULL;
+	pg_file *file = NULL;
+	pg_hogg_record a = session_record("keep", true);
+	pg_hogg_record b = session_record("added", true);
+	pg_hogg_edit edits[] = {{PG_HOGG_REPLACE, 0, &a},
+		{PG_HOGG_ADD, 0, &b}};
+	size_t size = 0;
+
+	b.cached_header = "TAIL";
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_batch_archive(context, "batch.hogg"));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_begin(context, "batch.hogg",
+		PG_CHECKSUM_LOGICAL, edits, ARRAY_SIZE(edits), &batch, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "abc", 3, &size, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_set_cached_header(batch, "OLD!", 4,
+		NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "abc", 3, &size, NULL));
+	EXPECT_EQ(PG_INVALID, pg_writer_finish(writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "abc", 3, &size, NULL));
+	EXPECT_EQ(PG_INVALID, pg_hogg_batch_set_cached_header(batch, "bad",
+		3, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_set_cached_header(batch, "HEAD", 4,
+		NULL));
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "abc", 3, &size, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_commit(batch, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+	ASSERT_EQ(PG_OK, pg_source_open(context, "batch.hogg", NULL, &source,
+		NULL));
+	EXPECT_EQ(PG_OK, pg_source_validate(source, NULL));
+	const char *names[] = {"keep", "added"};
+	const char *headers[] = {"HEAD", "TAIL"};
+
+	for (size_t i = 0; i < ARRAY_SIZE(names); i++) {
+		pg_file_info info = {};
+
+		ASSERT_EQ(PG_OK, pg_source_find(source, names[i], &file, NULL));
+		ASSERT_EQ(PG_OK, pg_file_inspect(file, &info, NULL));
+		ASSERT_EQ(4u, info.cached_header_size);
+		EXPECT_EQ(0, memcmp(headers[i], info.cached_header, 4));
+		ASSERT_EQ(PG_OK, pg_file_close(&file, NULL));
+	}
+	ASSERT_EQ(PG_OK, pg_source_close(&source, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, CheckpointsPartialStoredWritesAndDeferredHeaders)
+{
+	pg_context *context = NULL;
+	pg_hogg_batch *batch = NULL;
+	pg_hogg_batch_progress progress = {};
+	pg_hogg_record a = session_record("keep", true);
+	pg_hogg_record b = session_record("added", true);
+	pg_hogg_edit edits[] = {{PG_HOGG_REPLACE, 0, &a},
+		{PG_HOGG_ADD, 0, &b}};
+	pg_writer *writer = NULL;
+	pg_source *source = NULL;
+	pg_file *file = NULL;
+	size_t size = 0;
+	char bytes[3];
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_batch_archive(context, "batch.hogg"));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_session(context, "batch.hogg",
+		PG_CHECKSUM_LOGICAL, edits, 2, &prepared_id, &batch, &progress,
+		NULL));
+	EXPECT_EQ(0u, progress.completed);
+	EXPECT_EQ(0u, progress.partial_bytes);
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "abc", 3, &size, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_set_cached_header(batch, "HEAD", 4,
+		NULL));
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+	EXPECT_EQ(PG_INVALID, pg_hogg_batch_set_cached_header(batch, "NOPE",
+		4, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "a", 1, &size, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_checkpoint(batch, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "X", 1, &size, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+	EXPECT_EQ(PG_BUSY, pg_source_recover(context, "batch.hogg", NULL));
+	pg_hogg_transaction_info transaction = {};
+
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(context, "batch.hogg",
+		&prepared_id, &transaction, NULL));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_STAGING, transaction.state);
+	EXPECT_EQ(1u, transaction.progress.completed);
+	EXPECT_EQ(1u, transaction.progress.partial_bytes);
+
+	ASSERT_EQ(PG_OK, pg_source_open(context, "batch.hogg", NULL,
+		&source, NULL));
+	ASSERT_EQ(PG_OK, pg_source_read_all(source, "keep", bytes,
+		sizeof(bytes), &size, NULL));
+	EXPECT_EQ(0, memcmp(bytes, "old", sizeof(bytes)));
+	ASSERT_EQ(PG_OK, pg_source_close(&source, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_session(context, "batch.hogg",
+		PG_CHECKSUM_LOGICAL, edits, 2, &prepared_id, &batch, &progress,
+		NULL));
+	EXPECT_EQ(1u, progress.completed);
+	EXPECT_EQ(1u, progress.partial_bytes);
+	ASSERT_EQ(PG_OK, pg_hogg_batch_read_staged(batch, 0, 0, bytes,
+		sizeof(bytes), &size, NULL));
+	ASSERT_EQ(sizeof(bytes), size);
+	EXPECT_EQ(0, memcmp(bytes, "abc", sizeof(bytes)));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_read_staged(batch, 1, 0, bytes,
+		sizeof(bytes), &size, NULL));
+	ASSERT_EQ(1u, size);
+	EXPECT_EQ('a', bytes[0]);
+	EXPECT_EQ(PG_END, pg_hogg_batch_read_staged(batch, 1, 1, bytes,
+		sizeof(bytes), &size, NULL));
+	EXPECT_EQ(0u, size);
+	ASSERT_EQ(PG_OK, pg_hogg_batch_read_original(batch, 0, 0, bytes,
+		sizeof(bytes), &size, NULL));
+	ASSERT_EQ(sizeof(bytes), size);
+	EXPECT_EQ(0, memcmp(bytes, "old", sizeof(bytes)));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "bc", 2, &size, NULL));
+	EXPECT_EQ(PG_INVALID, pg_writer_finish(writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_set_cached_header(batch, "TAIL", 4,
+		NULL));
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	EXPECT_EQ(PG_CONFLICT, pg_hogg_batch_prepare(batch, &other_id, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_prepare(batch, NULL, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+	EXPECT_EQ(0, expect_absent("batch.hogg.piggle-batch"));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(context, "batch.hogg",
+		&prepared_id, &transaction, NULL));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_PREPARED, transaction.state);
+	EXPECT_EQ(0u, transaction.progress.completed);
+	EXPECT_EQ(0u, transaction.progress.partial_bytes);
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, "batch.hogg",
+		&prepared_id, NULL));
+	ASSERT_EQ(PG_OK, pg_source_open(context, "batch.hogg", NULL, &source,
+		NULL));
+	EXPECT_EQ(PG_OK, pg_source_validate(source, NULL));
+	const char *names[] = {"keep", "added"};
+	const char *headers[] = {"HEAD", "TAIL"};
+
+	for (size_t i = 0; i < ARRAY_SIZE(names); i++) {
+		pg_file_info info = {};
+
+		ASSERT_EQ(PG_OK, pg_source_find(source, names[i], &file, NULL));
+		ASSERT_EQ(PG_OK, pg_file_inspect(file, &info, NULL));
+		ASSERT_EQ(4u, info.cached_header_size);
+		EXPECT_EQ(0, memcmp(headers[i], info.cached_header, 4));
+		ASSERT_EQ(PG_OK, pg_file_close(&file, NULL));
+	}
+	ASSERT_EQ(PG_OK, pg_source_close(&source, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, SessionDiscardsAndRejectsChangedPlanAndId)
+{
+	pg_context *context = NULL;
+	pg_hogg_batch *batch = NULL;
+	pg_hogg_batch_progress progress = {};
+	pg_hogg_record a = session_record("keep");
+	pg_hogg_edit edit = {PG_HOGG_REPLACE, 0, &a};
+	pg_hogg_transaction_id wrong_id = {{9}};
+	pg_source *source = NULL;
+	pg_writer *writer = NULL;
+	size_t size = 0;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_batch_archive(context, "batch.hogg"));
+	const auto before = std::filesystem::file_size("batch.hogg");
+
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_session(context, "batch.hogg",
+		PG_CHECKSUM_LOGICAL, &edit, 1, &prepared_id, &batch, &progress,
+		NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "x", 1, &size, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_restart_entry(batch, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+	pg_hogg_transaction_info transaction = {};
+
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(context, "batch.hogg",
+		&prepared_id, &transaction, NULL));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_STAGING, transaction.state);
+	EXPECT_EQ(0u, transaction.progress.completed);
+	EXPECT_EQ(0u, transaction.progress.partial_bytes);
+	pg_source_options options = {PG_HOGG10, PG_WRITE, PG_CHECKSUM_LOGICAL};
+
+	EXPECT_EQ(PG_BUSY, pg_source_open(context, "batch.hogg", &options,
+		&source, NULL));
+	EXPECT_EQ(PG_CONFLICT, pg_hogg_batch_open_session(context,
+		"batch.hogg", PG_CHECKSUM_LOGICAL, &edit, 1, &wrong_id, &batch,
+		&progress, NULL));
+	a.name = "different";
+	EXPECT_EQ(PG_CONFLICT, pg_hogg_batch_open_session(context,
+		"batch.hogg", PG_CHECKSUM_LOGICAL, &edit, 1, &prepared_id,
+		&batch, &progress, NULL));
+	EXPECT_EQ(PG_CONFLICT, pg_hogg_transaction_discard(context,
+		"batch.hogg", &wrong_id, NULL));
+	EXPECT_EQ(PG_OK, pg_hogg_transaction_discard(context,
+		"batch.hogg", &prepared_id, NULL));
+	EXPECT_EQ(before, std::filesystem::file_size("batch.hogg"));
+	EXPECT_EQ(0, expect_absent("batch.hogg.piggle-batch"));
+	ASSERT_EQ(PG_OK, pg_source_open(context, "batch.hogg", &options,
+		&source, NULL));
+	EXPECT_EQ(PG_OK, pg_source_validate(source, NULL));
+	ASSERT_EQ(PG_OK, pg_source_close(&source, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+#ifdef __linux__
+TEST_F(ApiHoggBatch, RecoversDurablePartialPrefixAfterProcessExit)
+{
+	pg_context *context = NULL;
+	pg_hogg_batch *batch = NULL;
+	pg_hogg_batch_progress progress = {};
+	pg_hogg_record a = session_record("keep");
+	pg_hogg_edit edit = {PG_HOGG_REPLACE, 0, &a};
+	pg_writer *writer = NULL;
+	size_t size = 0;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_batch_archive(context, "batch.hogg"));
+	pid_t child = fork();
+
+	ASSERT_GE(child, 0);
+	if (!child) {
+		if (pg_hogg_batch_open_session(context, "batch.hogg",
+				PG_CHECKSUM_LOGICAL, &edit, 1, &prepared_id,
+				&batch, &progress, NULL) != PG_OK ||
+			pg_hogg_batch_open_writer(batch, &writer, NULL) !=
+				PG_OK ||
+			pg_writer_write(writer, "ab", 2, &size, NULL) !=
+				PG_OK ||
+			pg_hogg_batch_checkpoint(batch, NULL) != PG_OK ||
+			pg_writer_write(writer, "X", 1, &size, NULL) != PG_OK)
+			_exit(7);
+		_exit(0);
+	}
+	int status;
+
+	ASSERT_EQ(child, waitpid(child, &status, 0));
+	ASSERT_TRUE(WIFEXITED(status));
+	ASSERT_EQ(0, WEXITSTATUS(status));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_session(context, "batch.hogg",
+		PG_CHECKSUM_LOGICAL, &edit, 1, &prepared_id, &batch, &progress,
+		NULL));
+	ASSERT_EQ(0u, progress.completed);
+	ASSERT_EQ(2u, progress.partial_bytes);
+	char prefix[2];
+
+	ASSERT_EQ(PG_OK, pg_hogg_batch_read_staged(batch, progress.completed,
+		0, prefix, sizeof(prefix), &size, NULL));
+	ASSERT_EQ(sizeof(prefix), size);
+	EXPECT_EQ(0, memcmp("ab", prefix, sizeof(prefix)));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "c", 1, &size, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_prepare(batch, &prepared_id, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, "batch.hogg",
+		&prepared_id, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, ResumingSessionReapsOnlyItsInterruptedPrepare)
+{
+	pg_context *context = NULL;
+	pg_hogg_batch *batch = NULL;
+	pg_hogg_batch_progress progress = {};
+	pg_hogg_record a = session_record("keep");
+	pg_hogg_edit edit = {PG_HOGG_REPLACE, 0, &a};
+	pg_writer *writer = NULL;
+	size_t size = 0;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_batch_archive(context, "batch.hogg"));
+	std::ofstream(".piggle-redo-unrelated") << "other";
+	pid_t child = fork();
+
+	ASSERT_GE(child, 0);
+	if (!child) {
+		if (pg_hogg_batch_open_session(context, "batch.hogg",
+				PG_CHECKSUM_LOGICAL, &edit, 1, &prepared_id,
+				&batch, &progress, NULL) != PG_OK ||
+			pg_hogg_batch_open_writer(batch, &writer, NULL) !=
+				PG_OK ||
+			pg_writer_write(writer, "abc", 3, &size, NULL) !=
+				PG_OK ||
+			pg_writer_finish(writer, NULL) != PG_OK ||
+			pg_writer_close(&writer, NULL) != PG_OK ||
+			pg_hogg_batch_checkpoint(batch, NULL) != PG_OK)
+			_exit(7);
+		pg_test_journal_fault(25);
+		pg_hogg_batch_prepare(batch, &prepared_id, NULL);
+		_exit(8);
+	}
+	int status;
+
+	ASSERT_EQ(child, waitpid(child, &status, 0));
+	ASSERT_TRUE(WIFEXITED(status));
+	ASSERT_EQ(0, WEXITSTATUS(status));
+	std::filesystem::path abandoned;
+
+	for (const auto &item : std::filesystem::directory_iterator(".")) {
+		auto name = item.path().filename().string();
+
+		if (name.rfind(".piggle-redo-", 0) == 0 &&
+		    name != ".piggle-redo-unrelated")
+			abandoned = item.path();
+	}
+	ASSERT_FALSE(abandoned.empty());
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_session(context, "batch.hogg",
+		PG_CHECKSUM_LOGICAL, &edit, 1, &prepared_id, &batch, &progress,
+		NULL));
+	EXPECT_FALSE(std::filesystem::exists(abandoned));
+	EXPECT_TRUE(std::filesystem::exists(".piggle-redo-unrelated"));
+	EXPECT_EQ(1u, progress.completed);
+	ASSERT_EQ(PG_OK, pg_hogg_batch_prepare(batch, &prepared_id, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, "batch.hogg",
+		&prepared_id, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+#endif
+
+TEST_F(ApiHoggBatch, ReusesUnreferencedSpaceAcrossSessionReplacements)
+{
+	pg_context *context = NULL;
+	pg_archive_builder *builder = NULL;
+	pg_hogg_batch *batch = NULL;
+	pg_writer *writer = NULL;
+	pg_hogg_batch_progress progress = {};
+	const std::string a(65536, 'a');
+	const std::string b(65536, 'b');
+	pg_entry_options entry = {};
+
+	entry.compression = PG_COMPRESS_NEVER;
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_EQ(PG_OK, pg_archive_builder_create(context, "space.hogg",
+		PG_HOGG10, 0, &builder, NULL));
+	ASSERT_EQ(PG_OK, pg_archive_builder_write_all(builder, "item",
+		a.data(), a.size(), &entry, NULL));
+	ASSERT_EQ(PG_OK, pg_archive_builder_finish(builder, NULL));
+	ASSERT_EQ(PG_OK, pg_archive_builder_close(&builder, NULL));
+	const auto initial = std::filesystem::file_size("space.hogg");
+
+	for (unsigned i = 0; i < 8; i++) {
+		const std::string &data = i % 2 ? a : b;
+		pg_hogg_record record = session_record("item");
+		pg_hogg_edit edit = {PG_HOGG_REPLACE, 0, &record};
+		pg_hogg_transaction_id id = {{(uint8_t)(i + 1)}};
+		pg_hogg_batch_usage usage = {};
+		size_t written = 0;
+		const auto before = std::filesystem::file_size("space.hogg");
+
+		record.file[8] = 0;
+		record.file[10] = 1;
+		memcpy(record.file + 16, i % 2 ? "\x2d\x61\xaa\x54" :
+			"\xe2\xb7\xb6\x0d", 4);
+		ASSERT_EQ(PG_OK, pg_hogg_batch_open_session(context,
+			"space.hogg", PG_CHECKSUM_LOGICAL, &edit, 1, &id,
+			&batch, &progress, NULL));
+		EXPECT_EQ(before, std::filesystem::file_size("space.hogg"));
+		ASSERT_EQ(PG_OK, pg_hogg_batch_measure(batch, &usage, NULL));
+		EXPECT_EQ(0u, usage.relocated_bytes);
+		ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer,
+			NULL));
+		ASSERT_EQ(PG_OK, pg_writer_write(writer, data.data(),
+			data.size(), &written, NULL));
+		ASSERT_EQ(data.size(), written);
+		ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+		ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+		ASSERT_EQ(PG_OK, pg_hogg_batch_prepare(batch, &id, NULL));
+		ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+		ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context,
+			"space.hogg", &id, NULL));
+		EXPECT_EQ(before + usage.archive_growth,
+			std::filesystem::file_size("space.hogg"));
+	}
+	EXPECT_LE(std::filesystem::file_size("space.hogg"),
+		initial + a.size() + 2048);
+	pg_source *source = NULL;
+
+	ASSERT_EQ(PG_OK, pg_source_open(context, "space.hogg", NULL, &source,
+		NULL));
+	EXPECT_EQ(PG_OK, pg_source_validate(source, NULL));
+	ASSERT_EQ(PG_OK, pg_source_close(&source, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
 static pg_stored_write_options named_batch_options()
 {
 	pg_stored_write_options options = {};
@@ -902,6 +1396,8 @@ TEST_F(ApiHoggBatch, NamedPlanValidationRejectsConflictsAndBadMetadata)
 {
 	pg_context *context = NULL;
 	pg_hogg_batch *batch = NULL;
+	pg_hogg_batch_progress progress = {};
+	const pg_hogg_transaction_id id = {{42}};
 	pg_stored_write_options options = named_batch_options();
 	pg_hogg_named_edit edit = {PG_HOGG_ADD, "KEEP", &options};
 
@@ -946,11 +1442,52 @@ TEST_F(ApiHoggBatch, NamedPlanValidationRejectsConflictsAndBadMetadata)
 		{PG_HOGG_ADD, "asset/new", &options},
 		{PG_HOGG_ADD, "Asset\\new", &options}};
 
-	EXPECT_EQ(PG_INVALID, pg_hogg_batch_begin_named(context,
+	EXPECT_EQ(PG_INVALID, pg_hogg_batch_open_named_session(context,
 		"named.hogg", PG_CHECKSUM_LOGICAL, duplicates,
-		ARRAY_SIZE(duplicates), &batch, NULL));
+		ARRAY_SIZE(duplicates), &id, &batch, &progress, NULL));
 	EXPECT_EQ(nullptr, batch);
+	EXPECT_EQ(0u, progress.completed);
+	EXPECT_EQ(0u, progress.partial_bytes);
+	EXPECT_FALSE(std::filesystem::exists("named.hogg.piggle-batch"));
 	EXPECT_EQ(before, std::filesystem::file_size("named.hogg"));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, NamedSessionResumesEquivalentPlan)
+{
+	pg_context *context = NULL;
+	pg_hogg_batch *batch = NULL;
+	pg_writer *writer = NULL;
+	pg_hogg_batch_progress progress = {};
+	pg_stored_write_options options = named_batch_options();
+	pg_hogg_named_edit edit = {PG_HOGG_REPLACE, "KEEP", &options};
+	const pg_hogg_transaction_id id = {{43}};
+	size_t count = 0;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_batch_archive(context, "named.hogg"));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_named_session(context,
+		"named.hogg", PG_CHECKSUM_LOGICAL, &edit, 1, &id, &batch,
+		&progress, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "a", 1, &count, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_checkpoint(batch, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+	edit.name = "keep";
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_named_session(context,
+		"named.hogg", PG_CHECKSUM_LOGICAL, &edit, 1, &id, &batch,
+		&progress, NULL));
+	EXPECT_EQ(0u, progress.completed);
+	EXPECT_EQ(1u, progress.partial_bytes);
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "bc", 2, &count, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_prepare(batch, &id, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, "named.hogg", &id,
+		NULL));
 	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
 }
 
@@ -992,5 +1529,47 @@ TEST_F(ApiHoggBatch, NamedEditsPermitFileDirectoryTransitions)
 		ASSERT_EQ(PG_OK, pg_file_close(&file, NULL));
 		ASSERT_EQ(PG_OK, pg_source_close(&source, NULL));
 	}
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, NamedSessionResumesPreviousPhysicalPlan)
+{
+	pg_context *context = NULL;
+	pg_hogg_batch *batch = NULL;
+	pg_writer *writer = NULL;
+	pg_hogg_batch_progress progress = {};
+	pg_hogg_record record = session_record("keep", true);
+	const pg_hogg_edit physical = {PG_HOGG_REPLACE, 0, &record};
+	pg_stored_write_options options = named_batch_options();
+	options.cached_header_size = 4;
+	const pg_hogg_named_edit named = {PG_HOGG_REPLACE, "keep", &options};
+	const pg_hogg_transaction_id id = {{44}};
+	size_t written = 0;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_batch_archive(context, "named.hogg"));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_session(context, "named.hogg",
+		PG_CHECKSUM_LOGICAL, &physical, 1, &id, &batch, &progress,
+		NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "a", 1, &written, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_checkpoint(batch, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_named_session(context,
+		"named.hogg", PG_CHECKSUM_LOGICAL, &named, 1, &id, &batch,
+		&progress, NULL));
+	EXPECT_EQ(0u, progress.completed);
+	EXPECT_EQ(1u, progress.partial_bytes);
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "bc", 2, &written, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_set_cached_header(batch, "HEAD", 4,
+		NULL));
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_prepare(batch, &id, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, "named.hogg", &id,
+		NULL));
 	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
 }
