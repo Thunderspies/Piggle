@@ -13,6 +13,8 @@ extern "C" {
  * are indexed synchronously; a loose root is not recursively scanned.
  * NULL options -> AUTO/READ. Detect content, not suffix. No implicit
  * creation/recovery. Pending HOGG redo -> RECOVERY_REQUIRED and NULL out.
+ * An unselected HOGG transaction permits reading the old index. Writable
+ * open returns BUSY until the transaction is applied or discarded.
  * Same-context native alias already open -> BUSY. Writable HOGGs also hold
  * an exclusive OS lease through final reference release; contention -> BUSY.
  * Owned source on success.
@@ -236,6 +238,7 @@ PG_API pg_status PG_CALL pg_source_validate(
 /* Explicit HOGG redo recovery, including after open failed. Requires native
  * write access. Replay a committed batch sidecar or legacy journal
  * idempotently, flush and retire it, and refresh an already-open source.
+ * An unselected transaction returns BUSY. Resolve it using its ID.
  * Attached source control thread
  * required; an active staged writer -> BUSY. Idle readers may remain open.
  * Recovery serializes with read operations. Unknown profile

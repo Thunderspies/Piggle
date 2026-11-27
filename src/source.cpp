@@ -4378,6 +4378,9 @@ PG_API pg_status PG_CALL pg_source_open(pg_context *context,
 			if (source->access == PG_WRITE) {
 				status = pg_native_writer_lease(
 					fd, &native_code);
+				if (status == PG_OK)
+					status = pg_hogg_mutation_guard(
+						native_path, &native_code);
 				if (status != PG_OK)
 					goto cleanup;
 			}
@@ -5943,6 +5946,13 @@ PG_API pg_status PG_CALL pg_source_recover(
 				}
 				pg_source_unlock(source);
 				return status;
+			}
+			status = pg_hogg_prepared_probe(native_path,
+				&native_code);
+			if (status != PG_NOT_FOUND) {
+				if (status == PG_OK)
+					status = PG_BUSY;
+				goto cleanup_recover;
 			}
 		}
 		file_size = (uint64_t)opened.st_size;

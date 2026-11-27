@@ -1,5 +1,10 @@
 #include "../api_test.hpp"
 #include <fstream>
+#ifdef __linux__
+#include <sys/wait.h>
+#include <unistd.h>
+extern "C" void pg_test_journal_fault(int mode);
+#endif
 
 using ApiHoggBatch = piggle_test::ContractTest;
 
@@ -288,6 +293,478 @@ TEST_F(ApiHoggBatch, MarkFreeReverifiesAndPreservesSharedEa)
 	ASSERT_EQ(PG_OK, pg_source_close(&source, NULL));
 	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
 }
+
+namespace
+{
+constexpr pg_hogg_transaction_id prepared_id = {{0x38, 0x13}};
+constexpr pg_hogg_transaction_id other_id = {{0x38, 0x14}};
+
+struct stored_fixture {
+	uint8_t stored[14];
+	uint8_t digest[4];
+	char header[3];
+};
+
+constexpr stored_fixture entry_a = {
+	{0x78, 0x01, 0x01, 0x03, 0x00, 0xfc, 0xff,
+		'a', 'b', 'c', 0x02, 0x4d, 0x01, 0x27},
+	{0x90, 0x01, 0x50, 0x98}, {'A', '\0', 'a'}
+};
+constexpr stored_fixture entry_b = {
+	{0x78, 0x01, 0x01, 0x03, 0x00, 0xfc, 0xff,
+		'x', 'y', 'z', 0x02, 0xd7, 0x01, 0x6c},
+	{0xd1, 0x6f, 0xb3, 0x6f}, {'B', '\0', 'b'}
+};
+
+static void seed_stored(pg_context *context, const char *path,
+	const stored_fixture &entry)
+{
+	pg_archive_builder *builder = NULL;
+	pg_writer *writer = NULL;
+	pg_stored_write_options options = {};
+	size_t bytes = 0;
+
+	options.logical_size = 3;
+	options.stored_size = sizeof(entry.stored);
+	options.encoding = PG_ZLIB;
+	options.digest_kind = PG_DIGEST_MD5_32;
+	memcpy(options.digest, entry.digest, sizeof(entry.digest));
+	options.cached_header = entry.header;
+	options.cached_header_size = sizeof(entry.header);
+	ASSERT_EQ(PG_OK, pg_archive_builder_create(context, path, PG_HOGG10,
+		0, &builder, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_open_archive_builder_stored(builder,
+		"item", &options, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, entry.stored,
+		sizeof(entry.stored), &bytes, NULL));
+	ASSERT_EQ(sizeof(entry.stored), bytes);
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_archive_builder_finish(builder, NULL));
+	ASSERT_EQ(PG_OK, pg_archive_builder_close(&builder, NULL));
+}
+
+static void check_prepared_contents(pg_context *context, const char *path,
+	const stored_fixture &entry)
+{
+	pg_source *source = NULL;
+	pg_file *file = NULL;
+	pg_reader *reader = NULL;
+	pg_file_info info = {};
+	uint8_t actual[sizeof(entry.stored)];
+	size_t bytes = 0;
+
+	ASSERT_EQ(PG_OK, pg_source_open(context, path, NULL, &source, NULL));
+	EXPECT_EQ(PG_OK, pg_source_validate(source, NULL));
+	ASSERT_EQ(PG_OK, pg_source_find(source, "item", &file, NULL));
+	ASSERT_EQ(PG_OK, pg_file_inspect(file, &info, NULL));
+	ASSERT_EQ(sizeof(entry.header), info.cached_header_size);
+	EXPECT_EQ(0, memcmp(info.cached_header, entry.header,
+		sizeof(entry.header)));
+	ASSERT_EQ(PG_OK, pg_reader_open(file, PG_READ_STORED, &reader, NULL));
+	ASSERT_EQ(PG_OK, pg_reader_read(reader, actual, sizeof(actual),
+		&bytes, NULL));
+	ASSERT_EQ(sizeof(actual), bytes);
+	EXPECT_EQ(0, memcmp(actual, entry.stored, sizeof(actual)));
+	EXPECT_EQ(PG_OK, pg_reader_close(&reader, NULL));
+	EXPECT_EQ(PG_OK, pg_file_close(&file, NULL));
+	EXPECT_EQ(PG_OK, pg_source_close(&source, NULL));
+}
+
+static void fill_batch(pg_context *context, const char *destination,
+	const char *donor, pg_hogg_batch **batch)
+{
+	pg_source *source = NULL;
+	pg_file *file = NULL;
+	pg_file_info info = {};
+	pg_reader *reader = NULL;
+	pg_writer *writer = NULL;
+	pg_hogg_record record = {};
+
+	ASSERT_EQ(PG_OK, pg_source_open(context, donor, NULL, &source, NULL));
+	ASSERT_EQ(PG_OK, pg_source_find(source, "item", &file, NULL));
+	ASSERT_EQ(PG_OK, pg_file_inspect(file, &info, NULL));
+	ASSERT_LT(info.stored_size, 256u);
+	record.file[8] = (uint8_t)info.stored_size;
+	memcpy(record.file + 16, info.digest, 4);
+	record.file[24] = 0xfe;
+	record.file[25] = 0xff;
+	record.ea[8] = 3;
+	record.has_ea = 1;
+	record.name = "item";
+	record.cached_header = info.cached_header;
+	record.cached_header_size = info.cached_header_size;
+	const pg_hogg_edit edit = {PG_HOGG_REPLACE, 0, &record};
+
+	ASSERT_EQ(PG_OK, pg_hogg_batch_begin(context, destination,
+		PG_CHECKSUM_LOGICAL, &edit, 1, batch, NULL));
+	EXPECT_EQ(PG_INVALID, pg_hogg_batch_prepare(*batch, &prepared_id,
+		NULL));
+	ASSERT_EQ(PG_OK, pg_reader_open(file, PG_READ_STORED, &reader, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(*batch, &writer, NULL));
+	for (uint64_t total = 0; total < info.stored_size;) {
+		uint8_t chunk[2];
+		size_t read, written;
+
+		ASSERT_EQ(PG_OK, pg_reader_read(reader, chunk, sizeof(chunk),
+			&read, NULL));
+		ASSERT_GT(read, 0u);
+		ASSERT_EQ(PG_OK, pg_writer_write(writer, chunk, read, &written,
+			NULL));
+		ASSERT_EQ(read, written);
+		total += read;
+	}
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+	EXPECT_EQ(PG_BUSY, pg_hogg_batch_prepare(*batch, &prepared_id, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_reader_close(&reader, NULL));
+	ASSERT_EQ(PG_OK, pg_file_close(&file, NULL));
+	ASSERT_EQ(PG_OK, pg_source_close(&source, NULL));
+}
+
+static void prepare_swap_entry(pg_context *context, const char *destination,
+	const char *donor)
+{
+	pg_hogg_batch *batch = NULL;
+
+	ASSERT_NO_FATAL_FAILURE(
+		fill_batch(context, destination, donor, &batch));
+	const pg_hogg_transaction_id invalid_id = {};
+
+	EXPECT_EQ(PG_INVALID, pg_hogg_batch_prepare(batch, NULL, NULL));
+	EXPECT_EQ(PG_INVALID, pg_hogg_batch_prepare(batch, &invalid_id, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_prepare(batch, &prepared_id, NULL));
+	EXPECT_EQ(PG_INVALID, pg_hogg_batch_prepare(batch, &prepared_id, NULL));
+	EXPECT_EQ(PG_INVALID, pg_hogg_batch_commit(batch, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+}
+}
+
+TEST_F(ApiHoggBatch, ReopensPreparedArchivesAndCompletesSwap)
+{
+	pg_context *context = NULL;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "a.hogg", entry_a));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "b.hogg", entry_b));
+	ASSERT_NO_FATAL_FAILURE(
+		prepare_swap_entry(context, "a.hogg", "b.hogg"));
+	ASSERT_NO_FATAL_FAILURE(
+		prepare_swap_entry(context, "b.hogg", "a.hogg"));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_a));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "b.hogg",
+		entry_b));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, "a.hogg",
+		&prepared_id, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_b));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "b.hogg",
+		entry_b));
+	EXPECT_EQ(PG_NOT_FOUND, pg_hogg_transaction_apply(context, "a.hogg",
+		&prepared_id, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, "b.hogg",
+		&prepared_id, NULL));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "b.hogg",
+		entry_a));
+	EXPECT_EQ(0, expect_absent("a.hogg.piggle-prepared"));
+	EXPECT_EQ(0, expect_absent("b.hogg.piggle-prepared"));
+	EXPECT_EQ(0, expect_absent("a.hogg.piggle-redo"));
+	EXPECT_EQ(0, expect_absent("b.hogg.piggle-redo"));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, ReplaysSelectedPreparedRecordAfterReopen)
+{
+	pg_context *context = NULL;
+	pg_source *source = NULL;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "a.hogg", entry_a));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "b.hogg", entry_b));
+	ASSERT_NO_FATAL_FAILURE(
+		prepare_swap_entry(context, "a.hogg", "b.hogg"));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+	std::filesystem::rename("a.hogg.piggle-prepared", "a.hogg.piggle-redo");
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	EXPECT_EQ(PG_RECOVERY_REQUIRED, pg_source_open(context, "a.hogg",
+		NULL, &source, NULL));
+	EXPECT_EQ(nullptr, source);
+	EXPECT_EQ(PG_RECOVERY_REQUIRED, pg_hogg_transaction_discard(context,
+		"a.hogg", &prepared_id, NULL));
+	ASSERT_EQ(PG_OK, pg_source_recover(context, "a.hogg", NULL));
+	EXPECT_EQ(0, expect_absent("a.hogg.piggle-redo"));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_b));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, PrepareSuffixDoesNotReserveLooseFiles)
+{
+	std::ofstream("loose", std::ios::binary) << "old";
+	std::ofstream("loose.piggle-prepared", std::ios::binary) << "sibling";
+	pg_context *context = NULL;
+	pg_writer *writer = NULL;
+	pg_write_options options;
+	size_t written = 0;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	pg_write_options_init(&options, 3);
+	ASSERT_EQ(PG_OK, pg_writer_open_native(context, "loose", &options,
+		PG_OVERWRITE, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "new", 3, &written, NULL));
+	EXPECT_EQ(3u, written);
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	EXPECT_EQ(7u, std::filesystem::file_size("loose.piggle-prepared"));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, PreparedArchiveReservesWritesAndDiscardsOnlyMatchingId)
+{
+	pg_context *context = NULL;
+	pg_source *source = NULL;
+	pg_source_options write = {PG_HOGG10, PG_WRITE, PG_CHECKSUM_LOGICAL};
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "a.hogg", entry_a));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "b.hogg", entry_b));
+	const auto original_size = std::filesystem::file_size("a.hogg");
+
+	ASSERT_NO_FATAL_FAILURE(
+		prepare_swap_entry(context, "a.hogg", "b.hogg"));
+	EXPECT_GT(std::filesystem::file_size("a.hogg"), original_size);
+	EXPECT_EQ(PG_BUSY, pg_source_open(context, "a.hogg", &write, &source,
+		NULL));
+	EXPECT_EQ(nullptr, source);
+	EXPECT_EQ(PG_BUSY, pg_source_recover(context, "a.hogg", NULL));
+	pg_archive_builder *builder = NULL;
+
+	ASSERT_EQ(PG_OK, pg_archive_builder_create(context, "a.hogg", PG_HOGG10,
+		PG_OVERWRITE, &builder, NULL));
+	EXPECT_EQ(PG_BUSY, pg_archive_builder_finish(builder, NULL));
+	ASSERT_EQ(PG_OK, pg_archive_builder_close(&builder, NULL));
+	EXPECT_EQ(PG_CONFLICT, pg_hogg_transaction_apply(context, "a.hogg",
+		&other_id, NULL));
+	EXPECT_EQ(PG_CONFLICT, pg_hogg_transaction_discard(context, "a.hogg",
+		&other_id, NULL));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_a));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_discard(context, "a.hogg",
+		&prepared_id, NULL));
+	EXPECT_EQ(PG_NOT_FOUND, pg_hogg_transaction_discard(context, "a.hogg",
+		&prepared_id, NULL));
+	EXPECT_EQ(std::filesystem::file_size("a.hogg"), original_size);
+	EXPECT_EQ(0, expect_absent("a.hogg.piggle-prepared"));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_a));
+	ASSERT_EQ(PG_OK, pg_source_open(context, "a.hogg", &write, &source,
+		NULL));
+	ASSERT_EQ(PG_OK, pg_source_close(&source, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, PreparedEditRejectsReplacementArchiveIdentity)
+{
+	pg_context *context = NULL;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "a.hogg", entry_a));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "b.hogg", entry_b));
+	ASSERT_NO_FATAL_FAILURE(
+		prepare_swap_entry(context, "a.hogg", "b.hogg"));
+	ASSERT_EQ(0, rename("a.hogg", "original.hogg"));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "a.hogg", entry_a));
+	const auto size = std::filesystem::file_size("a.hogg");
+
+	EXPECT_EQ(PG_STALE, pg_hogg_transaction_apply(context, "a.hogg",
+		&prepared_id, NULL));
+	EXPECT_EQ(PG_STALE, pg_hogg_transaction_discard(context, "a.hogg",
+		&prepared_id, NULL));
+	EXPECT_EQ(size, std::filesystem::file_size("a.hogg"));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_a));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, ClosingUnpreparedBatchReclaimsItsAppend)
+{
+	pg_context *context = NULL;
+	pg_hogg_batch *batch = NULL;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "a.hogg", entry_a));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "b.hogg", entry_b));
+	const auto original_size = std::filesystem::file_size("a.hogg");
+
+	ASSERT_NO_FATAL_FAILURE(
+		fill_batch(context, "a.hogg", "b.hogg", &batch));
+	EXPECT_GT(std::filesystem::file_size("a.hogg"), original_size);
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+	EXPECT_EQ(original_size, std::filesystem::file_size("a.hogg"));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_a));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, PreparedEditRejectsChangedMetadataAtSameIdentity)
+{
+	pg_context *context = NULL;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "a.hogg", entry_a));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "b.hogg", entry_b));
+	ASSERT_NO_FATAL_FAILURE(
+		prepare_swap_entry(context, "a.hogg", "b.hogg"));
+	const auto prepared_time = std::filesystem::last_write_time("a.hogg");
+	const auto prepared_size = std::filesystem::file_size("a.hogg");
+	std::fstream archive("a.hogg",
+		std::ios::binary | std::ios::in | std::ios::out);
+
+	ASSERT_TRUE(archive.is_open());
+	archive.seekp(4144 + 12);
+	archive.put(42);
+	archive.close();
+	ASSERT_TRUE(archive.good());
+	std::filesystem::last_write_time("a.hogg", prepared_time);
+	EXPECT_EQ(PG_STALE, pg_hogg_transaction_apply(context, "a.hogg",
+		&prepared_id, NULL));
+	EXPECT_EQ(PG_STALE, pg_hogg_transaction_discard(context, "a.hogg",
+		&prepared_id, NULL));
+	EXPECT_EQ(prepared_size, std::filesystem::file_size("a.hogg"));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_a));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+#ifdef __linux__
+namespace
+{
+enum prepared_step {
+	PREPARE,
+	APPLY,
+	DISCARD
+};
+
+static void interrupt_prepared_step(pg_context *context, prepared_step step,
+	int fault)
+{
+	pid_t child = fork();
+
+	ASSERT_GE(child, 0);
+	if (!child) {
+		pg_hogg_batch *batch = NULL;
+
+		if (step == PREPARE)
+			fill_batch(context, "a.hogg", "b.hogg", &batch);
+		if (::testing::Test::HasFatalFailure())
+			_exit(2);
+		pg_test_journal_fault(fault);
+		if (step == PREPARE)
+			pg_hogg_batch_prepare(batch, &prepared_id, NULL);
+		else if (step == APPLY)
+			pg_hogg_transaction_apply(context, "a.hogg",
+				&prepared_id, NULL);
+		else
+			pg_hogg_transaction_discard(context, "a.hogg",
+				&prepared_id, NULL);
+		_exit(3);
+	}
+	int status;
+
+	ASSERT_EQ(child, waitpid(child, &status, 0));
+	ASSERT_TRUE(WIFEXITED(status));
+	ASSERT_EQ(0, WEXITSTATUS(status));
+}
+}
+
+TEST_F(ApiHoggBatch, InterruptedPrepareAndSelectionResumeById)
+{
+	pg_context *context = NULL;
+	pg_source *source = NULL;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "a.hogg", entry_a));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "b.hogg", entry_b));
+	ASSERT_NO_FATAL_FAILURE(interrupt_prepared_step(context, PREPARE, 26));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_a));
+
+	ASSERT_NO_FATAL_FAILURE(interrupt_prepared_step(context, APPLY, 19));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_a));
+	ASSERT_NO_FATAL_FAILURE(interrupt_prepared_step(context, APPLY, 20));
+	EXPECT_EQ(PG_RECOVERY_REQUIRED, pg_source_open(context, "a.hogg", NULL,
+		&source, NULL));
+	ASSERT_EQ(nullptr, source);
+	EXPECT_EQ(PG_RECOVERY_REQUIRED, pg_hogg_transaction_discard(context,
+		"a.hogg", &prepared_id, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, "a.hogg",
+		&prepared_id, NULL));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_b));
+	EXPECT_EQ(0, expect_absent("a.hogg.piggle-prepared"));
+	EXPECT_EQ(0, expect_absent("a.hogg.piggle-redo"));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, PrepareRequiresDataFlushBeforePublication)
+{
+	pg_context *context = NULL;
+	pg_hogg_batch *batch = NULL;
+	pg_error error = {};
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "a.hogg", entry_a));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "b.hogg", entry_b));
+	ASSERT_NO_FATAL_FAILURE(
+		fill_batch(context, "a.hogg", "b.hogg", &batch));
+
+	pg_test_journal_fault(28);
+	pg_status status = pg_hogg_batch_prepare(batch, &prepared_id, &error);
+	pg_test_journal_fault(0);
+	EXPECT_EQ(PG_IO, status);
+	EXPECT_EQ(EIO, error.native_code);
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+	EXPECT_EQ(PG_NOT_FOUND, pg_hogg_transaction_apply(context, "a.hogg",
+		&prepared_id, NULL));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_a));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, PartialPreparedPublicationRecoversThroughSourceApi)
+{
+	pg_context *context = NULL;
+	pg_error error = {};
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "a.hogg", entry_a));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "b.hogg", entry_b));
+	ASSERT_NO_FATAL_FAILURE(
+		prepare_swap_entry(context, "a.hogg", "b.hogg"));
+
+	pg_test_journal_fault(24);
+	pg_status status = pg_hogg_transaction_apply(context, "a.hogg",
+		&prepared_id, &error);
+	pg_test_journal_fault(0);
+	EXPECT_EQ(PG_RECOVERY_REQUIRED, status);
+	EXPECT_EQ(PG_IO, error.cause);
+	ASSERT_EQ(PG_OK, pg_source_recover(context, "a.hogg", NULL));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_b));
+	EXPECT_EQ(PG_NOT_FOUND, pg_hogg_transaction_apply(context, "a.hogg",
+		&prepared_id, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+#endif
 
 static pg_stored_write_options named_batch_options()
 {

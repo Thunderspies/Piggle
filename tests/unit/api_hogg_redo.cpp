@@ -258,6 +258,146 @@ TEST_F(ApiHoggRedo, RetirementPreservesLaterMetadata)
 }
 #endif /* PIGGLE_SHARED */
 
+namespace
+{
+using ApiHoggTransaction = piggle_test::ContractTest;
+
+const pg_hogg_transaction_id transaction_id = {{1}};
+const pg_hogg_transaction_id foreign_id = {{2}};
+
+static void seed_transaction_archive(pg_context *context)
+{
+	pg_archive_builder *builder = NULL;
+	ASSERT_EQ(PG_OK, pg_archive_builder_create(context, "archive.hogg",
+		PG_HOGG10, 0, &builder, NULL));
+	ASSERT_EQ(PG_OK, pg_archive_builder_finish(builder, NULL));
+	ASSERT_EQ(PG_OK, pg_archive_builder_close(&builder, NULL));
+}
+
+static pg_hogg_record transaction_record()
+{
+	pg_hogg_record record = {};
+	record.file[8] = 3;
+	memcpy(record.file + 16, "\x90\x01\x50\x98", 4);
+	record.file[24] = 0xfe;
+	record.file[25] = 0xff;
+	memset(record.ea + 4, 0xff, 4);
+	record.has_ea = 1;
+	record.name = "added";
+	return record;
+}
+
+static void stage_transaction(pg_context *context)
+{
+	pg_hogg_record record = transaction_record();
+	pg_hogg_edit edit = {PG_HOGG_ADD, 0, &record};
+	pg_hogg_batch *batch = NULL;
+	pg_writer *writer = NULL;
+	size_t bytes;
+
+	ASSERT_EQ(PG_OK, pg_hogg_batch_begin(context, "archive.hogg",
+		PG_CHECKSUM_LOGICAL, &edit, 1, &batch, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "abc", 3, &bytes, NULL));
+	ASSERT_EQ(3u, bytes);
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, NULL));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_prepare(batch, &transaction_id, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, NULL));
+}
+
+TEST_F(ApiHoggTransaction, InspectsAndAppliesTransaction)
+{
+	pg_context *context = NULL;
+	pg_hogg_transaction_info info = {};
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_transaction_archive(context));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(context, "archive.hogg",
+		&transaction_id, &info, NULL));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_ABSENT, info.state);
+	EXPECT_EQ(PG_NOT_FOUND, pg_hogg_transaction_discard(context,
+		"archive.hogg", &transaction_id, NULL));
+	ASSERT_NO_FATAL_FAILURE(stage_transaction(context));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(context, "archive.hogg",
+		&transaction_id, &info, NULL));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_PREPARED, info.state);
+	EXPECT_EQ(PG_CONFLICT, pg_hogg_transaction_apply(context,
+		"archive.hogg", &foreign_id, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, "archive.hogg",
+		&transaction_id, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(context, "archive.hogg",
+		&transaction_id, &info, NULL));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_ABSENT, info.state);
+	pg_source *source = NULL;
+	char payload[3];
+	size_t bytes;
+
+	ASSERT_EQ(PG_OK, pg_source_open(context, "archive.hogg", NULL,
+		&source, NULL));
+	ASSERT_EQ(PG_OK, pg_source_read_all(source, "added", payload,
+		sizeof(payload), &bytes, NULL));
+	EXPECT_EQ(sizeof(payload), bytes);
+	EXPECT_EQ(0, memcmp(payload, "abc", bytes));
+	ASSERT_EQ(PG_OK, pg_source_close(&source, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggTransaction, SelectedTransactionCannotBeDiscarded)
+{
+	pg_context *context = NULL;
+	pg_hogg_transaction_info info = {};
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_transaction_archive(context));
+	ASSERT_NO_FATAL_FAILURE(stage_transaction(context));
+#ifdef __linux__
+	std::filesystem::create_hard_link("archive.hogg.piggle-prepared",
+		"archive.hogg.piggle-redo");
+#else
+	std::filesystem::rename("archive.hogg.piggle-prepared",
+		"archive.hogg.piggle-redo");
+#endif
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(context, "archive.hogg",
+		&transaction_id, &info, NULL));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_SELECTED, info.state);
+	EXPECT_EQ(PG_CONFLICT, pg_hogg_transaction_inspect(context,
+		"archive.hogg", &foreign_id, &info, NULL));
+	EXPECT_EQ(PG_RECOVERY_REQUIRED, pg_hogg_transaction_discard(context,
+		"archive.hogg", &transaction_id, NULL));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, "archive.hogg",
+		&transaction_id, NULL));
+	EXPECT_EQ(0, expect_absent("archive.hogg.piggle-prepared"));
+	EXPECT_EQ(0, expect_absent("archive.hogg.piggle-redo"));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(context, "archive.hogg",
+		&transaction_id, &info, NULL));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_ABSENT, info.state);
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggTransaction, MalformedRecordDoesNotFallBackToOtherState)
+{
+	pg_context *context = NULL;
+	pg_hogg_transaction_info info = {};
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_transaction_archive(context));
+	ASSERT_NO_FATAL_FAILURE(stage_transaction(context));
+	const auto size = std::filesystem::file_size("archive.hogg");
+
+	ASSERT_EQ(0, put_bytes("archive.hogg.piggle-redo", "bad", 3));
+	EXPECT_EQ(PG_CORRUPT, pg_hogg_transaction_inspect(context,
+		"archive.hogg", &transaction_id, &info, NULL));
+	EXPECT_EQ(0u, info.state);
+	EXPECT_EQ(PG_CORRUPT, pg_hogg_transaction_discard(context,
+		"archive.hogg", &transaction_id, NULL));
+	EXPECT_EQ(size, std::filesystem::file_size("archive.hogg"));
+	EXPECT_TRUE(std::filesystem::exists("archive.hogg.piggle-prepared"));
+	EXPECT_EQ(0, expect_bytes("archive.hogg.piggle-redo", "bad", 3));
+	ASSERT_TRUE(std::filesystem::remove("archive.hogg.piggle-redo"));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, "archive.hogg",
+		&transaction_id, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+}
+
 #ifdef __linux__
 namespace
 {

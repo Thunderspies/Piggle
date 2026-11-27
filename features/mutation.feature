@@ -141,6 +141,14 @@ Feature: Physical deletion and format-aware archive editing
     Then the output contains both sound entries
     And the damaged original remains byte for byte intact
 
+  @EDIT-018
+  Scenario: Apply a durable HOGG edit after reopening
+    Given a HOGG update has been durably prepared
+    When I reopen the prepared HOGG for reading
+    Then its original entry is still visible
+    When I apply the prepared update from a new context
+    Then the replacement is visible and the prepare record is retired
+
   @EDIT-020
   Scenario: Commit a named HOGG batch with stored headers
     Given a HOGG archive for a named batch

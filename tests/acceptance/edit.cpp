@@ -1059,6 +1059,84 @@ THEN("^the damaged original remains byte for byte intact$")
 	EXPECT_EQ(read_native(w.paths.at("archive")), w.previous);
 }
 
+constexpr pg_hogg_transaction_id acceptance_prepare_id = {{0x61, 0x70}};
+
+GIVEN("^a HOGG update has been durably prepared$")
+{
+	[[maybe_unused]] World &w = world();
+
+	w.archive("archive", {{"a", "old"}}, PG_HOGG10);
+	ASSERT_EQ(PG_OK, pg_source_close(&w.sources.at("archive"), &w.error));
+	pg_hogg_record record = {};
+	pg_hogg_batch *batch = nullptr;
+	pg_writer *writer = nullptr;
+	size_t bytes = 0;
+
+	record.file[8] = 3;
+	memcpy(record.file + 16, "\x22\xaf\x64\x5d", 4);
+	record.file[24] = 0xfe;
+	record.file[25] = 0xff;
+	memset(record.ea + 4, 0xff, 4);
+	record.has_ea = 1;
+	record.name = "a";
+	const pg_hogg_edit edit = {PG_HOGG_REPLACE, 0, &record};
+
+	ASSERT_EQ(PG_OK, pg_hogg_batch_begin(w.context,
+		w.paths.at("archive").c_str(), PG_CHECKSUM_LOGICAL,
+		&edit, 1, &batch, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "new", 3, &bytes, &w.error));
+	ASSERT_EQ(3u, bytes);
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, &w.error));
+	ASSERT_EQ(PG_OK,
+		pg_hogg_batch_prepare(batch, &acceptance_prepare_id, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, &w.error));
+}
+
+WHEN("^I reopen the prepared HOGG for reading$")
+{
+	[[maybe_unused]] World &w = world();
+
+	w.open("archive", PG_READ);
+	expect_status(w.status, PG_OK, w.error);
+}
+
+THEN("^its original entry is still visible$")
+{
+	[[maybe_unused]] World &w = world();
+
+	w.select("a", false);
+	EXPECT_EQ("old", w.read(w.file));
+}
+
+WHEN("^I apply the prepared update from a new context$")
+{
+	[[maybe_unused]] World &w = world();
+
+	ASSERT_EQ(PG_OK, pg_file_close(&w.file, &w.error));
+	ASSERT_EQ(PG_OK, pg_source_close(&w.sources.at("archive"), &w.error));
+	ASSERT_EQ(PG_OK, pg_context_close(&w.context, &w.error));
+	ASSERT_EQ(PG_OK, pg_context_open(&w.context, &w.error));
+	w.status = pg_hogg_transaction_apply(w.context,
+		w.paths.at("archive").c_str(), &acceptance_prepare_id,
+		&w.error);
+	expect_status(w.status, PG_OK, w.error);
+	w.open("archive", PG_READ);
+	expect_status(w.status, PG_OK, w.error);
+}
+
+THEN("^the replacement is visible and the prepare record is retired$")
+{
+	[[maybe_unused]] World &w = world();
+
+	w.select("a", false);
+	EXPECT_EQ("new", w.read(w.file));
+	EXPECT_FALSE(std::filesystem::exists(
+		w.paths.at("archive") + ".piggle-prepared"));
+	EXPECT_FALSE(std::filesystem::exists(
+		w.paths.at("archive") + ".piggle-redo"));
+}
 
 GIVEN("^a HOGG archive for a named batch$")
 {

@@ -401,6 +401,8 @@ void pg_source_sync_destroy(pg_source *source);
 void pg_source_lock(pg_source *source);
 void pg_source_unlock(pg_source *source);
 pg_status pg_native_writer_lease(int fd, int *native_code);
+/* Check archive sidecars after acquiring a native writer lease. */
+pg_status pg_hogg_mutation_guard(const char *path, int *native_code);
 pg_status pg_native_target_lease(const char *path, int exists, int *out,
 		int *native_code);
 
@@ -528,6 +530,7 @@ void pg_tree_scope_unlock(pg_tree *tree);
 int pg_tree_on_control_thread(const pg_tree *tree);
 pg_status pg_tree_control_status(const pg_tree *tree, int mutation);
 pg_status pg_source_control_status(const pg_source *source, int mutation);
+pg_status pg_hogg_live_end(int fd, uint64_t size, uint64_t *out);
 
 struct pg_file {
 	pg_header_blob *header_blob;
