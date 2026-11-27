@@ -71,6 +71,7 @@ CHECK_IMPORT(pg_hogg_batch_prepare);
 CHECK_IMPORT(pg_hogg_transaction_inspect);
 CHECK_IMPORT(pg_hogg_transaction_apply);
 CHECK_IMPORT(pg_hogg_transaction_discard);
+CHECK_IMPORT(pg_hogg_trim_tail);
 static_assert(sizeof(piggle::pg_hogg_transaction_id) == 16,
 	"transaction ID ABI");
 CHECK_IMPORT(pg_hogg_batch_close);

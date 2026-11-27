@@ -54,6 +54,121 @@ std::string archive_bytes(const char *path)
 	return std::string(std::istreambuf_iterator<char>(input), {});
 }
 
+TEST_F(ApiHoggScan, TrimsTailWithoutTouchingPublishedBytes)
+{
+	pg_context *context = NULL;
+	pg_source *source = NULL;
+	uint64_t removed = UINT64_MAX;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(build_archive(context));
+	std::string original = archive_bytes("original.hogg");
+	std::string padded = original + std::string(32768, 'x');
+
+	ASSERT_EQ(0, put_bytes("original.hogg", padded.data(), padded.size()));
+	ASSERT_EQ(PG_OK, pg_hogg_trim_tail(context, "original.hogg", &removed,
+		NULL));
+	EXPECT_EQ(32768u, removed);
+	EXPECT_EQ(original, archive_bytes("original.hogg"));
+	ASSERT_EQ(PG_OK, pg_hogg_trim_tail(context, "original.hogg", &removed,
+		NULL));
+	EXPECT_EQ(0u, removed);
+	ASSERT_EQ(PG_OK, pg_source_open(context, "original.hogg", NULL,
+		&source, NULL));
+	EXPECT_EQ(PG_OK, pg_source_validate(source, NULL));
+	ASSERT_EQ(PG_OK, pg_source_close(&source, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggScan, TrimKeepsUnnamedRangesAndEmptyAnchors)
+{
+	pg_context *context = NULL;
+	uint64_t removed = UINT64_MAX;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(build_archive(context));
+	std::string image = archive_bytes("original.hogg");
+	uint64_t unnamed = image.size() + 8;
+	uint64_t anchor = unnamed + 23;
+
+	image.resize(anchor + 17, 'x');
+	uint8_t *rows = (uint8_t *)image.data() + 4144;
+	uint8_t *unnamed_record = rows + 4 * 32;
+	uint8_t *empty_record = rows + 5 * 32;
+
+	ASSERT_EQ(UINT32_MAX, pg_read_u32(unnamed_record + 8));
+	ASSERT_EQ(UINT32_MAX, pg_read_u32(empty_record + 8));
+	memset(unnamed_record, 0, 32);
+	pg_wire_u64(unnamed_record, unnamed);
+	pg_wire_u32(unnamed_record + 8, 5);
+	memset(empty_record, 0, 32);
+	pg_wire_u64(empty_record, anchor);
+	ASSERT_EQ(0, put_bytes("original.hogg", image.data(), image.size()));
+	ASSERT_EQ(PG_OK, pg_hogg_trim_tail(context, "original.hogg", &removed,
+		NULL));
+	EXPECT_EQ(17u, removed);
+	image.resize(anchor);
+	EXPECT_EQ(image, archive_bytes("original.hogg"));
+
+	/* Clear the empty file slot to isolate the unnamed payload bound. */
+	pg_wire_u32((uint8_t *)image.data() + 4144 + 5 * 32 + 8, UINT32_MAX);
+	ASSERT_EQ(0, put_bytes("original.hogg", image.data(), image.size()));
+	ASSERT_EQ(PG_OK, pg_hogg_trim_tail(context, "original.hogg", &removed,
+		NULL));
+	EXPECT_EQ(18u, removed);
+	image.resize(unnamed + 5);
+	EXPECT_EQ(image, archive_bytes("original.hogg"));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggScan, TrimPreservesAnArchiveWithAnOutOfBoundsEmptyOffset)
+{
+	pg_context *context = NULL;
+	uint64_t removed = UINT64_MAX;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(build_archive(context));
+	std::string image = archive_bytes("original.hogg");
+
+	image.append(32, 'x');
+	uint8_t *empty = (uint8_t *)image.data() + 4144 + 4 * 32;
+
+	ASSERT_EQ(UINT32_MAX, pg_read_u32(empty + 8));
+	memset(empty, 0, 32);
+	pg_wire_u64(empty, UINT64_MAX);
+	ASSERT_EQ(0, put_bytes("original.hogg", image.data(), image.size()));
+	ASSERT_EQ(PG_OK, pg_hogg_trim_tail(context, "original.hogg", &removed,
+		NULL));
+	EXPECT_EQ(0u, removed);
+	EXPECT_EQ(image, archive_bytes("original.hogg"));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggScan, TrimRequiresTheWriterLease)
+{
+	pg_context *context = NULL;
+	pg_context *other = NULL;
+	pg_source *writer = NULL;
+	pg_source_options options = {PG_HOGG10, PG_WRITE, PG_CHECKSUM_LOGICAL};
+	uint64_t removed = UINT64_MAX;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(build_archive(context));
+	std::string image = archive_bytes("original.hogg") + "discardable";
+
+	ASSERT_EQ(0, put_bytes("original.hogg", image.data(), image.size()));
+	ASSERT_EQ(PG_OK, pg_source_open(context, "original.hogg", &options,
+		&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_context_open(&other, NULL));
+	EXPECT_EQ(PG_BUSY, pg_hogg_trim_tail(other, "original.hogg", &removed,
+		NULL));
+	EXPECT_EQ(0u, removed);
+	EXPECT_EQ(image, archive_bytes("original.hogg"));
+	ASSERT_EQ(PG_OK, pg_source_close(&writer, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&other, NULL));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
 TEST_F(ApiHoggScan, ReportsDamageAndSalvagesExactStoredBytes)
 {
 	pg_context *context = NULL;

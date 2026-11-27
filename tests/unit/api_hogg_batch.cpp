@@ -532,6 +532,7 @@ TEST_F(ApiHoggBatch, PreparedArchiveReservesWritesAndDiscardsOnlyMatchingId)
 	pg_context *context = NULL;
 	pg_source *source = NULL;
 	pg_source_options write = {PG_HOGG10, PG_WRITE, PG_CHECKSUM_LOGICAL};
+	uint64_t removed;
 
 	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
 	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "a.hogg", entry_a));
@@ -544,6 +545,9 @@ TEST_F(ApiHoggBatch, PreparedArchiveReservesWritesAndDiscardsOnlyMatchingId)
 	EXPECT_EQ(PG_BUSY, pg_source_open(context, "a.hogg", &write, &source,
 		NULL));
 	EXPECT_EQ(nullptr, source);
+	EXPECT_EQ(PG_BUSY,
+		pg_hogg_trim_tail(context, "a.hogg", &removed, NULL));
+	EXPECT_EQ(0u, removed);
 	EXPECT_EQ(PG_BUSY, pg_source_recover(context, "a.hogg", NULL));
 	pg_archive_builder *builder = NULL;
 
@@ -685,6 +689,30 @@ static void interrupt_prepared_step(pg_context *context, prepared_step step,
 }
 }
 
+TEST_F(ApiHoggBatch, InterruptedPrepareBeforePublicationLeavesTrimmableTail)
+{
+	pg_context *context = NULL;
+	uint64_t removed;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "a.hogg", entry_a));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "b.hogg", entry_b));
+	const auto original_size = std::filesystem::file_size("a.hogg");
+
+	ASSERT_NO_FATAL_FAILURE(interrupt_prepared_step(context, PREPARE, 25));
+	EXPECT_EQ(PG_NOT_FOUND, pg_hogg_transaction_apply(context, "a.hogg",
+		&prepared_id, NULL));
+	const auto appended_size = std::filesystem::file_size("a.hogg");
+
+	ASSERT_GT(appended_size, original_size);
+	ASSERT_EQ(PG_OK, pg_hogg_trim_tail(context, "a.hogg", &removed, NULL));
+	EXPECT_EQ(appended_size - original_size, removed);
+	EXPECT_EQ(original_size, std::filesystem::file_size("a.hogg"));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_a));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
 TEST_F(ApiHoggBatch, InterruptedPrepareAndSelectionResumeById)
 {
 	pg_context *context = NULL;
@@ -712,6 +740,32 @@ TEST_F(ApiHoggBatch, InterruptedPrepareAndSelectionResumeById)
 		entry_b));
 	EXPECT_EQ(0, expect_absent("a.hogg.piggle-prepared"));
 	EXPECT_EQ(0, expect_absent("a.hogg.piggle-redo"));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
+}
+
+TEST_F(ApiHoggBatch, InterruptedDiscardLeavesTrimmableTail)
+{
+	pg_context *context = NULL;
+	uint64_t removed;
+
+	ASSERT_EQ(PG_OK, pg_context_open(&context, NULL));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "a.hogg", entry_a));
+	ASSERT_NO_FATAL_FAILURE(seed_stored(context, "b.hogg", entry_b));
+	const auto original_size = std::filesystem::file_size("a.hogg");
+
+	ASSERT_NO_FATAL_FAILURE(
+		prepare_swap_entry(context, "a.hogg", "b.hogg"));
+	ASSERT_NO_FATAL_FAILURE(interrupt_prepared_step(context, DISCARD, 27));
+	EXPECT_EQ(PG_NOT_FOUND, pg_hogg_transaction_apply(context, "a.hogg",
+		&prepared_id, NULL));
+	const auto appended_size = std::filesystem::file_size("a.hogg");
+
+	ASSERT_GT(appended_size, original_size);
+	ASSERT_EQ(PG_OK, pg_hogg_trim_tail(context, "a.hogg", &removed, NULL));
+	EXPECT_EQ(appended_size - original_size, removed);
+	EXPECT_EQ(original_size, std::filesystem::file_size("a.hogg"));
+	ASSERT_NO_FATAL_FAILURE(check_prepared_contents(context, "a.hogg",
+		entry_a));
 	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
 }
 

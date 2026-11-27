@@ -32,6 +32,7 @@ using ::pg_hogg_transaction_info;
 using ::pg_hogg_transaction_inspect;
 using ::pg_hogg_transaction_apply;
 using ::pg_hogg_transaction_discard;
+using ::pg_hogg_trim_tail;
 using ::pg_hogg_batch_apply;
 using ::pg_hogg_scan_open;
 using ::pg_hogg_scan_next;

@@ -274,6 +274,58 @@ pg_status pg_source_storage_inspect(
 	return pg_native_result(status, native_code, error);
 }
 
+PG_API pg_status PG_CALL pg_hogg_trim_tail(pg_context *context,
+	const char *path, uint64_t *removed_bytes, pg_error *error)
+{
+	if (removed_bytes)
+		*removed_bytes = 0;
+	if (!context || !path || !*path || !removed_bytes)
+		return pg_result(PG_INVALID, error);
+	pg_source_options options = {PG_HOGG10, PG_WRITE, PG_CHECKSUM_LOGICAL};
+	pg_source *source = NULL;
+
+	pg_context_lock(context);
+	pg_status status = pg_source_open(context, path, &options, &source,
+		error);
+
+	if (status != PG_OK) {
+		pg_context_unlock(context);
+		return status;
+	}
+	int native_code = 0;
+	uint64_t end = 0;
+	uint64_t size = (uint64_t)source->identity.st_size;
+
+	status = pg_storage_recheck(source, &native_code, true);
+	if (status == PG_OK)
+		status = pg_hogg_live_end(source->fd, size, &end);
+	if (status == PG_OK)
+		status = pg_storage_recheck(source, &native_code, true);
+	if (status == PG_OK && end < size)
+		status = pg_native_truncate(source->fd, end, &native_code);
+	if (status == PG_OK && end < size) {
+		*removed_bytes = size - end;
+		if (fsync(source->fd)) {
+			status = PG_COMMITTED;
+			native_code = errno;
+		}
+	}
+	pg_error cleanup = {};
+	pg_status closed = pg_source_close(&source, &cleanup);
+	pg_status cause = status == PG_COMMITTED ? PG_IO : PG_OK;
+
+	if (status == PG_OK && closed != PG_OK) {
+		status = *removed_bytes ? PG_COMMITTED : closed;
+		cause = closed;
+		native_code = cleanup.native_code;
+	}
+	pg_context_unlock(context);
+	pg_native_result(status, native_code, error);
+	if (error && status == PG_COMMITTED)
+		error->cause = cause;
+	return status;
+}
+
 pg_status pg_source_compact(pg_source *source, const char *path,
 	const pg_archive_build_options *options, pg_error *error)
 {
