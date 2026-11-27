@@ -1229,8 +1229,8 @@ static pg_status pg_prepared_finish_locked(const char *path,
 	return status;
 }
 
-static pg_status pg_session_finish_locked(const char *path, int fd,
-	const struct stat *identity,
+static pg_status pg_session_finish_locked(const char *path,
+	const pg_redo_location *location, int fd, const struct stat *identity,
 	const pg_hogg_transaction_id *id, pg_transaction_action action,
 	pg_hogg_transaction_info *info, int *native_code);
 
@@ -1257,8 +1257,8 @@ static pg_status pg_transaction_finish(pg_context *context, const char *path,
 			&cause, info);
 		/* Only fall back when neither publication record was opened. */
 		if (status == PG_NOT_FOUND && record.fd < 0)
-			status = pg_session_finish_locked(path, fd, &identity,
-				id, action, info, &native_code);
+			status = pg_session_finish_locked(path, &location, fd,
+				&identity, id, action, info, &native_code);
 	}
 	free(redo.image);
 	if (fd >= 0 && close(fd) && status == PG_OK) {
@@ -1651,6 +1651,25 @@ pg_status pg_hogg_session_checkpoint(const char *path, int fd,
 	return pg_redo_close(&location, marker, status, native_code);
 }
 
+static pg_status pg_session_observe(const pg_redo_location *location,
+	int fd, const struct stat *identity, const pg_hogg_session *session,
+	int *stable, int *native_code)
+{
+	struct stat current;
+	pg_status status = pg_redo_target(location, fd, identity, &current,
+		native_code);
+
+	*stable = 0;
+	if (status == PG_OK && session->stamp_valid &&
+		session->length == (uint64_t)current.st_size) {
+		uint64_t stamp[4];
+
+		*stable = pg_session_stamp(fd, &current, stamp) &&
+			!memcmp(stamp, session->stamp, sizeof(stamp));
+	}
+	return status;
+}
+
 pg_status pg_hogg_session_metadata(const char *path,
 	const pg_hogg_session *session, void *buffer, int *native_code)
 {
@@ -1814,8 +1833,8 @@ static pg_status pg_session_discard_locked(const char *path, int fd,
 	return status;
 }
 
-static pg_status pg_session_finish_locked(const char *path, int fd,
-	const struct stat *identity,
+static pg_status pg_session_finish_locked(const char *path,
+	const pg_redo_location *location, int fd, const struct stat *identity,
 	const pg_hogg_transaction_id *id, pg_transaction_action action,
 	pg_hogg_transaction_info *info, int *native_code)
 {
@@ -1837,7 +1856,8 @@ static pg_status pg_session_finish_locked(const char *path, int fd,
 	info->state = PG_HOGG_TRANSACTION_STAGING;
 	info->progress.completed = (size_t)session.completed;
 	info->progress.partial_bytes = session.partial;
-	return PG_OK;
+	return pg_session_observe(location, fd, identity, &session,
+		&info->unchanged_since_checkpoint, native_code);
 }
 
 PG_API pg_status PG_CALL pg_hogg_transaction_inspect(pg_context *context,

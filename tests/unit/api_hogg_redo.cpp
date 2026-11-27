@@ -1,4 +1,5 @@
 #include "../api_test.hpp"
+#include <chrono>
 #ifdef __linux__
 #include <sys/wait.h>
 extern "C" void pg_test_journal_fault(int mode);
@@ -338,6 +339,7 @@ TEST_F(ApiHoggTransaction, InspectsAndAppliesTransaction)
 	EXPECT_EQ(PG_HOGG_TRANSACTION_ABSENT, info.state);
 	EXPECT_EQ(0u, info.progress.completed);
 	EXPECT_EQ(0u, info.progress.partial_bytes);
+	EXPECT_EQ(0, info.unchanged_since_checkpoint);
 	EXPECT_EQ(PG_NOT_FOUND, pg_hogg_transaction_discard(context,
 		"archive.hogg", &transaction_id, NULL));
 	ASSERT_NO_FATAL_FAILURE(stage_transaction(context, true));
@@ -346,6 +348,18 @@ TEST_F(ApiHoggTransaction, InspectsAndAppliesTransaction)
 	EXPECT_EQ(PG_HOGG_TRANSACTION_STAGING, info.state);
 	EXPECT_EQ(0u, info.progress.completed);
 	EXPECT_EQ(1u, info.progress.partial_bytes);
+#ifdef __linux__
+	EXPECT_EQ(1, info.unchanged_since_checkpoint);
+	const auto timestamp = std::filesystem::last_write_time("archive.hogg");
+
+	std::filesystem::last_write_time("archive.hogg",
+		timestamp - std::chrono::seconds(2));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(context, "archive.hogg",
+		&transaction_id, &info, NULL));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_STAGING, info.state);
+	EXPECT_EQ(0, info.unchanged_since_checkpoint);
+	EXPECT_EQ(1u, info.progress.partial_bytes);
+#endif
 	EXPECT_EQ(PG_BUSY, pg_hogg_transaction_apply(context, "archive.hogg",
 		&transaction_id, NULL));
 	EXPECT_EQ(PG_CONFLICT, pg_hogg_transaction_discard(context,
@@ -360,6 +374,7 @@ TEST_F(ApiHoggTransaction, InspectsAndAppliesTransaction)
 	EXPECT_EQ(PG_HOGG_TRANSACTION_PREPARED, info.state);
 	EXPECT_EQ(0u, info.progress.completed);
 	EXPECT_EQ(0u, info.progress.partial_bytes);
+	EXPECT_EQ(0, info.unchanged_since_checkpoint);
 	EXPECT_EQ(PG_CONFLICT, pg_hogg_transaction_apply(context,
 		"archive.hogg", &foreign_id, NULL));
 	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, "archive.hogg",
