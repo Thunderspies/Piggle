@@ -18,10 +18,20 @@ static unsigned marker_count;
 static int redo_selected;
 static int redo_sealed;
 static int redo_partial;
+static bool prepare_changed;
 
 static bool redo_marker(const char *path)
 {
 	static const char suffix[] = ".piggle-redo";
+	size_t length = strlen(path);
+
+	return length >= sizeof(suffix) - 1 &&
+		!strcmp(path + length - sizeof(suffix) + 1, suffix);
+}
+
+static bool prepared_marker(const char *path)
+{
+	static const char suffix[] = ".piggle-prepared";
 	size_t length = strlen(path);
 
 	return length >= sizeof(suffix) - 1 &&
@@ -40,6 +50,7 @@ extern "C" void pg_test_journal_fault(int mode)
 	redo_selected = 0;
 	redo_sealed = 0;
 	redo_partial = 0;
+	prepare_changed = false;
 }
 
 extern "C" ssize_t pwrite64(
@@ -96,6 +107,16 @@ extern "C" ssize_t pwrite(
 
 extern "C" int fsync(int fd)
 {
+	if ((fault_mode == 26 || fault_mode == 27) && prepare_changed) {
+		if (syscall(SYS_fsync, fd))
+			_exit(2);
+		_exit(0);
+	}
+	if (fault_mode == 28) {
+		fault_mode = 0;
+		errno = EIO;
+		return -1;
+	}
 	if (fault_mode >= 13 && fault_mode <= 15 && marker_written &&
 		marker_count == (unsigned)(fault_mode - 12)) {
 		if (syscall(SYS_fsync, fd))
@@ -133,6 +154,8 @@ extern "C" int unlinkat(int fd, const char *path, int flags)
 
 	if (fault_mode == 5 && result == 0)
 		unlinked = 1;
+	if (fault_mode == 27 && result == 0 && prepared_marker(path))
+		prepare_changed = true;
 	return result;
 }
 
@@ -162,7 +185,8 @@ extern "C" int renameat(
 extern "C" int linkat(int from, const char *old_path, int to,
 	const char *new_path, int flags)
 {
-	if (fault_mode == 19 && redo_marker(new_path))
+	if ((fault_mode == 19 && redo_marker(new_path)) ||
+		(fault_mode == 25 && prepared_marker(new_path)))
 		_exit(0);
 	if ((fault_mode == 17 || fault_mode == 18) && from != to &&
 		!strcmp(new_path, "output")) {
@@ -176,6 +200,8 @@ extern "C" int linkat(int from, const char *old_path, int to,
 	if (fault_mode >= 20 && fault_mode <= 24 && !result &&
 		redo_marker(new_path))
 		redo_selected = 1;
+	if (fault_mode == 26 && !result && prepared_marker(new_path))
+		prepare_changed = true;
 	return result;
 }
 

@@ -174,6 +174,35 @@ static inline int pg_native_stat_same(const struct stat *before,
 		;
 }
 
+static inline pg_status pg_native_truncate(int fd, uint64_t length,
+		int *native_code)
+{
+	if (length > INT64_MAX)
+		return PG_LIMIT;
+#ifdef _WIN32
+	FILE_END_OF_FILE_INFO eof;
+
+	eof.EndOfFile.QuadPart = (int64_t)length;
+	if (!SetFileInformationByHandle((HANDLE)_get_osfhandle(fd),
+			FileEndOfFileInfo, &eof, sizeof(eof))) {
+		*native_code = (int)GetLastError();
+		return PG_IO;
+	}
+#else
+	off_t offset = (off_t)length;
+
+	if (offset < 0 || (uint64_t)offset != length)
+		return PG_LIMIT;
+	while (ftruncate(fd, offset)) {
+		if (errno == EINTR)
+			continue;
+		*native_code = errno;
+		return PG_IO;
+	}
+#endif
+	return PG_OK;
+}
+
 static inline pg_status pg_native_alias(pg_context *context, int parent,
 		const struct stat *target, int exists,
 		pg_source *allowed_source, int *native_code)

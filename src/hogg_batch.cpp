@@ -964,8 +964,27 @@ static pg_status pg_batch_stage_metadata(pg_hogg_batch *batch,
 		batch->data, batch->data_size, &written, native_code);
 }
 
-PG_API pg_status PG_CALL pg_hogg_batch_commit(pg_hogg_batch *batch,
-	pg_error *error)
+static pg_status pg_batch_observe(pg_hogg_batch *batch, struct stat *current,
+	int *native_code)
+{
+	pg_source *source = batch->source;
+	struct stat path;
+
+	if (fstat(source->fd, current) || lstat(source->native_path, &path)) {
+		*native_code = errno;
+		return PG_IO;
+	}
+	if (!pg_native_stat_same(current, &path) ||
+		current->st_dev != source->identity.st_dev ||
+		current->st_ino != source->identity.st_ino ||
+		current->st_nlink != 1 ||
+		(uint64_t)current->st_size != batch->staged_length)
+		return PG_STALE;
+	return PG_OK;
+}
+
+static pg_status pg_batch_publish(pg_hogg_batch *batch,
+	const pg_hogg_transaction_id *id, pg_error *error)
 {
 	if (!batch || batch->finished)
 		return pg_result(PG_INVALID, error);
@@ -975,27 +994,74 @@ PG_API pg_status PG_CALL pg_hogg_batch_commit(pg_hogg_batch *batch,
 		return pg_result(PG_INVALID, error);
 	batch->finished = 1;
 	pg_source *source = batch->source;
-	struct stat path, current;
+	struct stat current;
 	int native_code = 0;
+	pg_status status = pg_batch_observe(batch, &current, &native_code);
 
-	if (fstat(source->fd, &current) ||
-		lstat(source->native_path, &path))
-		return pg_native_result(PG_IO, errno, error);
-	if (!pg_native_stat_same(&current, &path) ||
-		current.st_dev != source->identity.st_dev ||
-		current.st_ino != source->identity.st_ino ||
-		current.st_nlink != 1 ||
-		(uint64_t)current.st_size != batch->staged_length)
-		return pg_result(PG_STALE, error);
-	pg_status status = pg_batch_stage_metadata(batch, &native_code);
-
+	if (status == PG_OK)
+		status = pg_batch_stage_metadata(batch, &native_code);
 	if (status != PG_OK)
 		return pg_native_result(status, native_code, error);
 	if (fstat(source->fd, &current))
 		return pg_native_result(PG_IO, errno, error);
+	uint64_t end = batch->data_offset + batch->data_size;
+
+	if (id)
+		return pg_hogg_prepare_save(source->native_path, source->fd,
+			&current, (uint64_t)source->identity.st_size,
+			batch->image, batch->image_size, end, id, error);
 	return pg_hogg_redo_commit(source->native_path, source->fd, &current,
-		batch->image, batch->image_size,
-		batch->data_offset + batch->data_size, error);
+		batch->image, batch->image_size, end, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_batch_commit(pg_hogg_batch *batch,
+	pg_error *error)
+{
+	return pg_batch_publish(batch, NULL, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_batch_prepare(pg_hogg_batch *batch,
+	const pg_hogg_transaction_id *id, pg_error *error)
+{
+	const pg_hogg_transaction_id empty = {};
+
+	if (!id || !memcmp(id->bytes, empty.bytes, sizeof(empty.bytes)))
+		return pg_result(PG_INVALID, error);
+	return pg_batch_publish(batch, id, error);
+}
+
+static pg_status pg_batch_reclaim(pg_hogg_batch *batch, pg_error *error)
+{
+	pg_source *source = batch->source;
+	uint64_t original_length = (uint64_t)source->identity.st_size;
+
+	if (batch->finished || batch->staged_length == original_length)
+		return PG_OK;
+	struct stat current;
+	int native_code = 0;
+	pg_status status = pg_batch_observe(batch, &current, &native_code);
+	uint64_t live_end = 0;
+
+	if (status == PG_OK)
+		status = pg_hogg_mutation_guard(source->native_path,
+			&native_code);
+	if (status == PG_OK)
+		status = pg_hogg_live_end(source->fd, batch->staged_length,
+			&live_end);
+	if (status == PG_OK && live_end > original_length)
+		status = PG_STALE;
+	if (status == PG_OK)
+		status = pg_batch_observe(batch, &current, &native_code);
+	if (status == PG_OK)
+		status = pg_native_truncate(source->fd, original_length,
+			&native_code);
+	if (status == PG_OK && fsync(source->fd)) {
+		pg_native_result(PG_COMMITTED, errno, error);
+		if (error)
+			error->cause = PG_IO;
+		return PG_COMMITTED;
+	}
+	return pg_native_result(status, native_code, error);
 }
 
 PG_API pg_status PG_CALL pg_hogg_batch_close(pg_hogg_batch **batch,
@@ -1013,12 +1079,14 @@ PG_API pg_status PG_CALL pg_hogg_batch_close(pg_hogg_batch **batch,
 	pg_context *context = owned->source->context;
 
 	pg_context_lock(context);
+	pg_status status = pg_batch_reclaim(owned, error);
 	owned->source->live_writers--;
-	pg_status status = pg_source_close(&owned->source, error);
+	pg_status closed = pg_source_close(&owned->source,
+		status == PG_OK ? error : NULL);
 
 	pg_context_unlock(context);
 	pg_batch_dispose(owned);
-	return status;
+	return status == PG_OK ? closed : status;
 }
 
 static pg_status pg_batch_transfer(pg_hogg_scan *donor, uint32_t slot,

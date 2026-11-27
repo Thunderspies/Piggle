@@ -67,6 +67,12 @@ CHECK_IMPORT(pg_hogg_batch_begin);
 CHECK_IMPORT(pg_hogg_batch_begin_named);
 CHECK_IMPORT(pg_hogg_batch_open_writer);
 CHECK_IMPORT(pg_hogg_batch_commit);
+CHECK_IMPORT(pg_hogg_batch_prepare);
+CHECK_IMPORT(pg_hogg_transaction_inspect);
+CHECK_IMPORT(pg_hogg_transaction_apply);
+CHECK_IMPORT(pg_hogg_transaction_discard);
+static_assert(sizeof(piggle::pg_hogg_transaction_id) == 16,
+	"transaction ID ABI");
 CHECK_IMPORT(pg_hogg_batch_close);
 CHECK_IMPORT(pg_hogg_batch_apply);
 CHECK_IMPORT(pg_hogg_scan_open);

@@ -9,6 +9,12 @@ extern "C" {
 typedef struct pg_hogg_batch pg_hogg_batch;
 typedef struct pg_hogg_scan pg_hogg_scan;
 
+/* Opaque nonzero identifier supplied by the caller. Do not reuse an ID for
+ * another transaction on the same archive. */
+typedef struct pg_hogg_transaction_id {
+	uint8_t bytes[16];
+} pg_hogg_transaction_id;
+
 /* Little-endian wire rows. has_ea is 0 or 1. name is the resolved original
  * spelling, or NULL for an unnamed record. An empty cached header is absent.
  * For input, supply resolved values when the donor rows reference them.
@@ -91,10 +97,63 @@ PG_API pg_status PG_CALL pg_hogg_batch_open_writer(pg_hogg_batch *batch,
 PG_API pg_status PG_CALL pg_hogg_batch_commit(pg_hogg_batch *batch,
 		pg_error *error);
 
+/* Seal a durable, unpublished batch. Require all payloads finished and the
+ * writer closed. Borrow id through return. Old metadata remains readable.
+ * An accepted attempt leaves batch close-only, including on failure.
+ * Close releases the lease. After INDETERMINATE, resolve the ID using the
+ * caller's durable decision. Apply or discard the prepare explicitly. */
+PG_API pg_status PG_CALL pg_hogg_batch_prepare(pg_hogg_batch *batch,
+		const pg_hogg_transaction_id *id, pg_error *error);
+
 /* Release ownership, without implicit commit. A live writer returns BUSY.
- * NULL *batch succeeds. Unselected staged bytes may remain unreferenced.
+ * NULL *batch succeeds. Before a publication attempt, reclaim the batch's
+ * append if the archive still matches. Cleanup can report an error after
+ * consuming the handle. Prepared data survives close.
  */
 PG_API pg_status PG_CALL pg_hogg_batch_close(pg_hogg_batch **batch,
+		pg_error *error);
+
+enum {
+	PG_HOGG_TRANSACTION_ABSENT = 0,
+	PG_HOGG_TRANSACTION_PREPARED = 2,
+	PG_HOGG_TRANSACTION_SELECTED
+};
+
+typedef struct pg_hogg_transaction_info {
+	uint32_t state;
+} pg_hogg_transaction_info;
+
+/* Inspect a pending transaction on a regular, singly linked HOGG under a
+ * short exclusive writer lease. No record returns OK with ABSENT.
+ * A different ID returns CONFLICT. Malformed records return their validation
+ * error. A selected redo without a transaction ID returns RECOVERY_REQUIRED.
+ * No publication or cleanup. out required and zeroed on error, other inputs
+ * borrow through return.
+ */
+PG_API pg_status PG_CALL pg_hogg_transaction_inspect(pg_context *context,
+		const char *archive, const pg_hogg_transaction_id *id,
+		pg_hogg_transaction_info *out, pg_error *error);
+
+/* Publish a matching prepared transaction or recover a matching selected
+ * transaction. Require a regular, singly linked HOGG and its exclusive
+ * writer lease. Borrow inputs through return. Retire the record after
+ * successful apply. Absent -> NOT_FOUND. Verify archive
+ * contents when the record is absent to determine whether an earlier apply
+ * finished. Different ID -> CONFLICT. Selection makes the edit irrevocable.
+ * The caller must coordinate any other archives.
+ */
+PG_API pg_status PG_CALL pg_hogg_transaction_apply(pg_context *context,
+		const char *archive, const pg_hogg_transaction_id *id,
+		pg_error *error);
+
+/* Discard a matching unselected prepared transaction and reclaim its
+ * unpublished tail. An absent transaction returns NOT_FOUND. Selected
+ * work returns RECOVERY_REQUIRED; a different ID returns CONFLICT. Require
+ * a regular, singly linked HOGG and its exclusive writer lease. Borrow
+ * inputs through return.
+ */
+PG_API pg_status PG_CALL pg_hogg_transaction_discard(pg_context *context,
+		const char *archive, const pg_hogg_transaction_id *id,
 		pg_error *error);
 
 typedef struct pg_hogg_transfer {

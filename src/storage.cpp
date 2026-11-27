@@ -32,7 +32,8 @@ static uint64_t pg_storage_union(pg_storage_range *ranges, size_t count)
 	return bytes;
 }
 
-static pg_status pg_storage_recheck(pg_source *source, int *native_code)
+static pg_status pg_storage_recheck(pg_source *source, int *native_code,
+	bool singly_linked = false)
 {
 	struct stat opened, path;
 
@@ -47,29 +48,118 @@ static pg_status pg_storage_recheck(pg_source *source, int *native_code)
 	if (!pg_native_stat_same(&source->identity, &opened) ||
 		!pg_native_stat_same(&opened, &path))
 		return PG_STALE;
+	if (singly_linked && (opened.st_nlink != 1 || path.st_nlink != 1))
+		return PG_CONFLICT;
 	return PG_OK;
+}
+
+struct pg_hogg_storage {
+	uint64_t table;
+	uint64_t metadata_end;
+	uint64_t live_end;
+	uint32_t file_bytes;
+	uint32_t data_file;
+	pg_storage_range internal;
+	size_t count;
+};
+
+static pg_status pg_storage_hogg_layout(int fd, uint64_t size,
+	pg_hogg_storage *layout)
+{
+	uint8_t header[24];
+	pg_status status = pg_read_span(fd, size, 0, header, sizeof(header));
+
+	if (status != PG_OK)
+		return status;
+	if (pg_read_u32(header) != 0xdeadf00d || pg_read_u16(header + 4) != 10)
+		return PG_UNSUPPORTED;
+	uint32_t operation = pg_read_u16(header + 6);
+	uint32_t file_bytes = pg_read_u32(header + 8);
+	uint32_t ea_bytes = pg_read_u32(header + 12);
+	uint32_t journal = pg_read_u16(header + 20);
+
+	if (operation < 8 || journal < 12 || file_bytes % 32 || ea_bytes % 16)
+		return PG_CORRUPT;
+	layout->table = 24 + operation + journal;
+	layout->metadata_end = layout->table + file_bytes + ea_bytes;
+	layout->live_end = layout->metadata_end;
+	layout->file_bytes = file_bytes;
+	layout->data_file = pg_read_u32(header + 16);
+	return layout->metadata_end > size ? PG_CORRUPT : PG_OK;
+}
+
+static pg_status pg_storage_hogg_ranges(int fd, uint64_t size,
+	pg_hogg_storage *layout, pg_storage_range *ranges)
+{
+	pg_table_window window = {};
+
+	for (uint32_t i = 0; i < layout->file_bytes / 32; ++i) {
+		const uint8_t *row;
+		pg_status status = pg_table_row(fd, size, layout->table,
+			layout->file_bytes, 32 * (uint64_t)i, 32,
+			&window, &row);
+
+		if (status != PG_OK)
+			return status;
+		uint32_t length = pg_read_u32(row + 8);
+		uint64_t offset = pg_read_u64(row);
+
+		if (length == UINT32_MAX)
+			continue;
+		if (length && (offset < layout->metadata_end || offset > size ||
+			length > size - offset))
+			return PG_CORRUPT;
+		/* Empty offsets may anchor EOF. Preserve the full file if a
+		 * legacy empty record anchors an offset outside the file.
+		 */
+		uint64_t end = offset > size ? size : offset + length;
+
+		if (end > layout->live_end)
+			layout->live_end = end;
+		if (!ranges || !length)
+			continue;
+		if (i == layout->data_file)
+			layout->internal = {offset, end};
+		else
+			ranges[layout->count++] = {offset, end};
+	}
+	return PG_OK;
+}
+
+pg_status pg_hogg_live_end(int fd, uint64_t size, uint64_t *out)
+{
+	pg_hogg_storage layout = {};
+	pg_status status = pg_storage_hogg_layout(fd, size, &layout);
+
+	if (status == PG_OK)
+		status = pg_storage_hogg_ranges(fd, size, &layout, NULL);
+	if (status == PG_OK)
+		*out = layout.live_end;
+	return status;
 }
 
 static pg_status pg_storage_measure(
 	pg_source *source, pg_source_storage_info *out)
 {
-	uint8_t header[24], disk[32];
 	uint64_t size = (uint64_t)source->identity.st_size;
 	uint64_t base = 0;
-	uint32_t files = 0, data_file = UINT32_MAX;
+	uint32_t files = 0;
+	pg_hogg_storage hogg = {};
 	pg_storage_range internal = {};
-	pg_status status = pg_read_span(source->fd, size, 0, header,
-		source->format == PG_HOGG10 ? 24 : 16);
-
-	if (status != PG_OK)
-		return status;
+	pg_status status;
 	if (source->format == PG_HOGG10) {
-		files = pg_read_u32(header + 8) / 32;
-		data_file = pg_read_u32(header + 16);
-		base = 24 + pg_read_u16(header + 6) + pg_read_u16(header + 20) +
-			(uint64_t)pg_read_u32(header + 8) +
-			pg_read_u32(header + 12);
+		status = pg_storage_hogg_layout(source->fd, size, &hogg);
+		if (status != PG_OK)
+			return status;
+		files = hogg.file_bytes / 32;
+		base = hogg.metadata_end;
 	} else {
+		uint8_t header[16], disk[12];
+
+		status = pg_read_span(source->fd, size, 0, header,
+			sizeof(header));
+		if (status != PG_OK)
+			return status;
 		files = pg_read_u32(header + 12);
 		base = pg_read_u16(header + 8) +
 			(uint64_t)files * pg_read_u16(header + 10);
@@ -91,34 +181,10 @@ static pg_status pg_storage_measure(
 	size_t count = 0;
 
 	if (source->format == PG_HOGG10) {
-		uint64_t table =
-			24 + pg_read_u16(header + 6) + pg_read_u16(header + 20);
-
-		pg_table_window window = {};
-
-		for (uint32_t i = 0; i < files; i++) {
-			const uint8_t *row;
-
-			status = pg_table_row(source->fd, size, table,
-				pg_read_u32(header + 8), 32 * (uint64_t)i,
-				32, &window, &row);
-			if (status != PG_OK)
-				break;
-			uint32_t length = pg_read_u32(row + 8);
-			uint64_t offset = pg_read_u64(row);
-
-			if (!length || length == UINT32_MAX)
-				continue;
-			if (offset < base || offset > size ||
-				length > size - offset) {
-				status = PG_CORRUPT;
-				break;
-			}
-			if (i == data_file)
-				internal = {offset, offset + length};
-			else
-				ranges[count++] = {offset, offset + length};
-		}
+		status = pg_storage_hogg_ranges(source->fd, size, &hogg,
+			ranges);
+		count = hogg.count;
+		internal = hogg.internal;
 	} else {
 		for (pg_source_record *record = source->records; record;
 			record = record->next) {

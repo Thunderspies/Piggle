@@ -10,6 +10,14 @@
 enum {
 	PG_REDO_HEADER_SIZE = 96,
 	PG_REDO_DIGEST_AT = 80,
+	PG_PREPARE_ID_AT = 80,
+	PG_PREPARE_ORIGINAL_EOF_AT = 96,
+	PG_PREPARE_ORIGINAL_HASH_AT = 104,
+	PG_PREPARE_MTIME_AT = 120,
+	PG_PREPARE_MTIME_NSEC_AT = 128,
+	PG_PREPARE_RESERVED_AT = 132,
+	PG_PREPARE_DIGEST_AT = 136,
+	PG_PREPARE_HEADER_SIZE = 152,
 	PG_REDO_SEAL_SIZE = 16
 };
 
@@ -31,6 +39,9 @@ struct pg_redo_record {
 	int fd;
 	uint64_t seal_at;
 	uint8_t seal[PG_REDO_SEAL_SIZE];
+	bool prepared;
+	pg_hogg_transaction_id id;
+	uint64_t original_eof;
 };
 
 static pg_status pg_redo_io(int *native_code)
@@ -39,28 +50,30 @@ static pg_status pg_redo_io(int *native_code)
 	return PG_IO;
 }
 
-static pg_status pg_redo_name(const char *path, char **out)
+static pg_status pg_redo_name(const char *path, char **out, bool prepared)
 {
-	static const char suffix[] = ".piggle-redo";
+	const char *suffix = prepared ? ".piggle-prepared" : ".piggle-redo";
+	size_t suffix_size = strlen(suffix) + 1;
 	size_t length = strlen(path);
 
-	if (length > SIZE_MAX - sizeof(suffix))
+	if (length > SIZE_MAX - suffix_size)
 		return PG_LIMIT;
-	*out = (char *)malloc(length + sizeof(suffix));
+	*out = (char *)malloc(length + suffix_size);
 	if (!*out)
 		return PG_NOMEM;
 	memcpy(*out, path, length);
-	memcpy(*out + length, suffix, sizeof(suffix));
+	memcpy(*out + length, suffix, suffix_size);
 	return PG_OK;
 }
 
 /* A regular archive can be read without directory listing permission.
  * Avoid opening its parent when no selected sidecar exists.
  */
-static pg_status pg_redo_probe(const char *path, int *native_code)
+static pg_status pg_redo_probe(const char *path, int *native_code,
+	bool prepared)
 {
 	char *marker = NULL;
-	pg_status status = pg_redo_name(path, &marker);
+	pg_status status = pg_redo_name(path, &marker, prepared);
 
 	if (status != PG_OK)
 		return status;
@@ -77,8 +90,18 @@ static pg_status pg_redo_probe(const char *path, int *native_code)
 	return PG_IO;
 }
 
+pg_status pg_hogg_redo_probe(const char *path, int *native_code)
+{
+	return pg_redo_probe(path, native_code, false);
+}
+
+pg_status pg_hogg_prepared_probe(const char *path, int *native_code)
+{
+	return pg_redo_probe(path, native_code, true);
+}
+
 static pg_status pg_redo_open_location(const char *path,
-	pg_redo_location *location, int *native_code)
+	pg_redo_location *location, int *native_code, bool prepared = false)
 {
 	char *absolute = realpath(path, NULL);
 
@@ -89,7 +112,7 @@ static pg_status pg_redo_open_location(const char *path,
 
 	free(absolute);
 	return status == PG_OK ? pg_redo_name(location->archive,
-		&location->marker) : status;
+		&location->marker, prepared) : status;
 }
 
 static pg_status pg_redo_close(const pg_redo_location *location, int fd,
@@ -318,13 +341,92 @@ static pg_status pg_redo_validate_image(int fd, const uint8_t *image,
 	return PG_OK;
 }
 
-static void pg_redo_digest(const uint8_t *header, const uint8_t *image,
-	size_t size, uint8_t digest[16])
+static pg_status pg_redo_original_hash(int fd, uint64_t original_eof,
+	uint8_t digest[16], int *native_code)
+{
+	uint8_t header[24];
+	pg_status status = pg_redo_read_bytes(fd, original_eof, 0, header,
+		sizeof(header), native_code);
+
+	if (status != PG_OK)
+		return status;
+	uint32_t op = pg_read_u16(header + 6);
+	uint32_t dl = pg_read_u16(header + 20);
+	uint32_t files = pg_read_u32(header + 8);
+	uint32_t eas = pg_read_u32(header + 12);
+	uint64_t end = 24 + op + dl + (uint64_t)files + eas;
+
+	if (pg_read_u32(header) != 0xdeadf00d ||
+		pg_read_u16(header + 4) != 10 || op < 8 || dl < 12 ||
+		files % 32 || eas % 16 || end > original_eof)
+		return PG_CORRUPT;
+	pg_table_window window = {};
+
+	for (uint64_t at = 0; at < files; at += 32) {
+		const uint8_t *row;
+
+		status = pg_table_row(fd, original_eof, 24 + op + dl,
+			files, at, 32, &window, &row);
+		if (status != PG_OK) {
+			if (status == PG_IO)
+				*native_code = errno;
+			return status;
+		}
+		uint64_t offset = pg_read_u64(row);
+		uint32_t length = pg_read_u32(row + 8);
+
+		if (length && length != UINT32_MAX &&
+			(offset < end || offset > original_eof ||
+				length > original_eof - offset))
+			return PG_CORRUPT;
+	}
+	pg_md5 hash;
+	uint8_t bytes[65536];
+
+	pg_md5_init(&hash);
+	for (uint64_t at = 0; at < end;) {
+		uint64_t left = end - at;
+		size_t amount = left > sizeof(bytes) ? sizeof(bytes) : left;
+
+		status = pg_redo_read_bytes(fd, original_eof, at, bytes,
+			amount, native_code);
+		if (status != PG_OK)
+			return status;
+		pg_md5_update(&hash, bytes, amount);
+		at += amount;
+	}
+	pg_md5_finish(&hash, digest);
+	return PG_OK;
+}
+
+static uint32_t pg_redo_mtime_nsec(const struct stat *identity)
+{
+#if defined(__linux__)
+	return (uint32_t)identity->st_mtim.tv_nsec;
+#elif defined(__APPLE__)
+	return (uint32_t)identity->st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+	return identity->st_mtime_nsec;
+#else
+	(void)identity;
+	return 0;
+#endif
+}
+
+static bool pg_transaction_id_valid(const pg_hogg_transaction_id *id)
+{
+	static const pg_hogg_transaction_id zero = {};
+
+	return id && memcmp(id->bytes, zero.bytes, sizeof(id->bytes));
+}
+
+static void pg_redo_digest(const uint8_t *header, size_t digest_at,
+	const uint8_t *image, size_t size, uint8_t digest[16])
 {
 	pg_md5 hash;
 
 	pg_md5_init(&hash);
-	pg_md5_update(&hash, header, PG_REDO_DIGEST_AT);
+	pg_md5_update(&hash, header, digest_at);
 	pg_md5_update(&hash, image, size);
 	pg_md5_finish(&hash, digest);
 }
@@ -342,7 +444,7 @@ static void pg_redo_seal(const uint8_t digest[16], uint8_t seal[16])
 
 static pg_status pg_redo_load(const pg_redo_location *location, int fd,
 	const struct stat *identity, int flags, pg_redo_record *record,
-	pg_hogg_redo *out, int *native_code)
+	pg_hogg_redo *out, int *native_code, bool unselected = false)
 {
 	flags |= O_NOFOLLOW | O_CLOEXEC;
 #ifdef O_NONBLOCK
@@ -365,35 +467,63 @@ static pg_status pg_redo_load(const pg_redo_location *location, int fd,
 
 	if (status != PG_OK)
 		return status;
-	uint8_t header[PG_REDO_HEADER_SIZE];
+	uint8_t header[PG_PREPARE_HEADER_SIZE];
 	uint64_t physical = (uint64_t)sidecar.st_size;
 
 	status = pg_redo_read_bytes(record->fd, physical, 0, header,
-		sizeof(header), native_code);
+		PG_REDO_HEADER_SIZE, native_code);
 	if (status != PG_OK)
 		return status;
 	if (memcmp(header, pg_redo_magic, sizeof(pg_redo_magic)) ||
 		pg_read_u32(header + 12))
 		return PG_CORRUPT;
-	if (pg_read_u32(header + 8) != 1)
+	uint32_t version = pg_read_u32(header + 8);
+
+	if (version != 1 && version != 2)
 		return PG_UNSUPPORTED;
+	record->prepared = version == 2;
+	if (unselected && !record->prepared)
+		return PG_CORRUPT;
+	if (record->prepared && (flags & O_RDWR) && target.st_nlink != 1)
+		return PG_CONFLICT;
+	size_t header_size = record->prepared ? PG_PREPARE_HEADER_SIZE :
+		PG_REDO_HEADER_SIZE;
+	size_t digest_at = record->prepared ? PG_PREPARE_DIGEST_AT :
+		PG_REDO_DIGEST_AT;
+
+	if (record->prepared) {
+		status = pg_redo_read_bytes(record->fd, physical,
+			PG_REDO_HEADER_SIZE, header + PG_REDO_HEADER_SIZE,
+			header_size - PG_REDO_HEADER_SIZE, native_code);
+		if (status != PG_OK)
+			return status;
+		memcpy(record->id.bytes, header + PG_PREPARE_ID_AT,
+			sizeof(record->id.bytes));
+		if (!pg_transaction_id_valid(&record->id) ||
+			pg_read_u32(header + PG_PREPARE_RESERVED_AT))
+			return PG_CORRUPT;
+		record->original_eof =
+			pg_read_u64(header + PG_PREPARE_ORIGINAL_EOF_AT);
+	}
 	if (pg_read_u64(header + 16) != (uint64_t)target.st_dev ||
 		pg_read_u64(header + 24) != (uint64_t)target.st_ino)
 		return PG_STALE;
 	uint64_t token_at = pg_read_u64(header + 32);
 	uint64_t image_size = pg_read_u64(header + 40);
-	uint64_t available = physical - PG_REDO_HEADER_SIZE;
+	uint64_t available = physical - header_size;
 
 	if (image_size < 24 || image_size > UINT32_MAX ||
 		image_size > token_at || image_size > available ||
-		available - image_size > PG_REDO_SEAL_SIZE)
+		available - image_size > PG_REDO_SEAL_SIZE ||
+		(unselected && available != image_size) ||
+		(record->prepared && record->original_eof > token_at))
 		return PG_CORRUPT;
 	if (image_size > SIZE_MAX)
 		return PG_LIMIT;
 	uint8_t geometry_header[24];
 	pg_redo_geometry geometry;
 
-	status = pg_redo_read_bytes(record->fd, physical, PG_REDO_HEADER_SIZE,
+	status = pg_redo_read_bytes(record->fd, physical, header_size,
 		geometry_header, sizeof(geometry_header), native_code);
 	if (status != PG_OK)
 		return status;
@@ -409,7 +539,7 @@ static pg_status pg_redo_load(const pg_redo_location *location, int fd,
 	bool applied = false;
 	auto validate = [&]() -> pg_status {
 		pg_status checked = pg_redo_read_bytes(record->fd, physical,
-			PG_REDO_HEADER_SIZE + sizeof(geometry_header),
+			header_size + sizeof(geometry_header),
 			image + sizeof(geometry_header),
 			(size_t)image_size - sizeof(geometry_header),
 			native_code);
@@ -418,10 +548,11 @@ static pg_status pg_redo_load(const pg_redo_location *location, int fd,
 			return checked;
 		uint8_t digest[16];
 
-		pg_redo_digest(header, image, (size_t)image_size, digest);
-		if (memcmp(digest, header + PG_REDO_DIGEST_AT, sizeof(digest)))
+		pg_redo_digest(header, digest_at, image, (size_t)image_size,
+			digest);
+		if (memcmp(digest, header + digest_at, sizeof(digest)))
 			return PG_CHECKSUM;
-		record->seal_at = PG_REDO_HEADER_SIZE + image_size;
+		record->seal_at = header_size + image_size;
 		pg_redo_seal(digest, record->seal);
 		if (available - image_size == PG_REDO_SEAL_SIZE) {
 			uint8_t seal[PG_REDO_SEAL_SIZE];
@@ -448,6 +579,24 @@ static pg_status pg_redo_load(const pg_redo_location *location, int fd,
 			return checked;
 		if (memcmp(token, header + 48, sizeof(token)))
 			return PG_CHECKSUM;
+		if (unselected) {
+			if (pg_read_u64(header + PG_PREPARE_MTIME_AT) !=
+					(uint64_t)target.st_mtime ||
+				pg_read_u32(
+					header + PG_PREPARE_MTIME_NSEC_AT) !=
+					pg_redo_mtime_nsec(&target))
+				return PG_STALE;
+			uint8_t original[16];
+
+			checked = pg_redo_original_hash(fd,
+				record->original_eof, original, native_code);
+			if (checked != PG_OK)
+				return checked;
+			if (memcmp(original,
+					header + PG_PREPARE_ORIGINAL_HASH_AT,
+					sizeof(original)))
+				return PG_STALE;
+		}
 		return pg_redo_validate_image(fd, image, (size_t)image_size,
 			token_at, native_code);
 	};
@@ -523,12 +672,13 @@ pg_status pg_hogg_redo_read(const char *path, int fd,
 {
 	*out = {};
 	*native_code = 0;
-	pg_status status = pg_redo_probe(path, native_code);
+	pg_status status = pg_hogg_redo_probe(path, native_code);
 
 	if (status != PG_OK)
 		return status;
 	pg_redo_location location = {-1, NULL, NULL};
-	pg_redo_record record = {-1, 0, {}};
+	pg_redo_record record = {};
+	record.fd = -1;
 
 	status = pg_redo_open_location(path, &location, native_code);
 	if (status == PG_OK)
@@ -567,23 +717,116 @@ static int pg_redo_select(int parent, const char *temp, const char *marker)
 #endif
 }
 
-pg_status pg_hogg_redo_commit(const char *path, int fd,
+static pg_status pg_redo_select_record(const pg_redo_location *location,
+	const char *from, pg_redo_record *record, int *native_code)
+{
+	struct stat expected;
+
+	if (fstat(record->fd, &expected))
+		return pg_redo_io(native_code);
+	if (pg_redo_select(location->parent, from, location->marker)) {
+		int code = errno;
+		struct stat named;
+
+		*native_code = code;
+		if (!fstatat(location->parent, location->marker, &named,
+				AT_SYMLINK_NOFOLLOW) &&
+			pg_native_stat_same(&expected, &named))
+			return PG_INDETERMINATE;
+		return code == EEXIST ? PG_EXISTS : PG_IO;
+	}
+	struct stat named;
+
+	if (fstatat(location->parent, location->marker, &named,
+			AT_SYMLINK_NOFOLLOW)) {
+		*native_code = errno;
+		return PG_INDETERMINATE;
+	}
+	if (!pg_native_stat_same(&expected, &named))
+		return PG_INDETERMINATE;
+#ifdef _WIN32
+	/* The renamed handle can retain a stale volume identity. */
+	int selected = openat(location->parent, location->marker,
+		O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+	struct stat opened;
+
+	if (selected < 0) {
+		*native_code = errno;
+		return PG_INDETERMINATE;
+	}
+	if (fstat(selected, &opened)) {
+		*native_code = errno;
+		close(selected);
+		return PG_INDETERMINATE;
+	}
+	if (!pg_native_stat_same(&expected, &opened)) {
+		close(selected);
+		return PG_INDETERMINATE;
+	}
+	int previous = record->fd;
+
+	record->fd = selected;
+	if (close(previous)) {
+		*native_code = errno;
+		return PG_INDETERMINATE;
+	}
+#endif
+	return PG_OK;
+}
+
+static pg_status pg_redo_present_at(const pg_redo_location *location,
+	const char *name, int *native_code)
+{
+	struct stat ignored;
+
+	if (!fstatat(location->parent, name, &ignored, AT_SYMLINK_NOFOLLOW))
+		return PG_OK;
+	return errno == ENOENT ? PG_NOT_FOUND : pg_redo_io(native_code);
+}
+
+static pg_status pg_redo_check_available(const pg_redo_location *location,
+	bool prepare, int *native_code)
+{
+	char *other = NULL;
+	pg_status status = pg_redo_name(location->archive, &other, !prepare);
+
+	if (status != PG_OK)
+		return status;
+	status = pg_redo_present_at(location,
+		prepare ? other : location->marker, native_code);
+	if (status == PG_OK)
+		status = PG_RECOVERY_REQUIRED;
+	else if (status == PG_NOT_FOUND) {
+		status = pg_redo_present_at(location,
+			prepare ? location->marker : other, native_code);
+		if (status == PG_OK)
+			status = PG_BUSY;
+		else if (status == PG_NOT_FOUND)
+			status = PG_OK;
+	}
+	free(other);
+	return status;
+}
+
+static pg_status pg_redo_save(const char *path, int fd,
 	const struct stat *identity, const uint8_t *image, size_t image_size,
-	uint64_t token_at, pg_error *error)
+	uint64_t token_at, uint64_t original_eof,
+	const pg_hogg_transaction_id *id, pg_error *error)
 {
 	pg_redo_location location = {-1, NULL, NULL};
-	pg_redo_record record = {-1, 0, {}};
+	pg_redo_record record = {};
+	record.fd = -1;
 	int native_code = 0, temp_cleanup = 0;
 	pg_status cause = PG_OK;
 	char temp[sizeof(".piggle-redo-") + 32] = ".piggle-redo-";
 	bool temp_created = false;
 	auto commit = [&]() -> pg_status {
 		pg_status status = pg_redo_open_location(path, &location,
-			&native_code);
+			&native_code, id != NULL);
 
 		if (status != PG_OK)
 			return status;
-		struct stat target, existing;
+		struct stat target;
 
 		status = pg_redo_target(&location, fd, identity, &target,
 			&native_code);
@@ -591,21 +834,24 @@ pg_status pg_hogg_redo_commit(const char *path, int fd,
 			return status;
 		if (target.st_nlink != 1)
 			return PG_CONFLICT;
-		if (!fstatat(location.parent, location.marker, &existing,
-				AT_SYMLINK_NOFOLLOW))
-			return PG_RECOVERY_REQUIRED;
-		if (errno != ENOENT)
-			return pg_redo_io(&native_code);
+		status = pg_redo_check_available(&location, id != NULL,
+			&native_code);
+		if (status != PG_OK)
+			return status;
 		if (token_at != (uint64_t)target.st_size)
 			return PG_STALE;
 		status = pg_redo_validate_image(fd, image, image_size, token_at,
 			&native_code);
 		if (status != PG_OK)
 			return status;
-		uint8_t header[PG_REDO_HEADER_SIZE] = {};
+		uint8_t header[PG_PREPARE_HEADER_SIZE] = {};
+		size_t header_size = id ? PG_PREPARE_HEADER_SIZE :
+			PG_REDO_HEADER_SIZE;
+		size_t digest_at = id ? PG_PREPARE_DIGEST_AT :
+			PG_REDO_DIGEST_AT;
 
 		memcpy(header, pg_redo_magic, sizeof(pg_redo_magic));
-		pg_wire_u32(header + 8, 1);
+		pg_wire_u32(header + 8, id ? 2 : 1);
 		pg_wire_u64(header + 16, (uint64_t)target.st_dev);
 		pg_wire_u64(header + 24, (uint64_t)target.st_ino);
 		pg_wire_u64(header + 32, token_at);
@@ -621,51 +867,73 @@ pg_status pg_hogg_redo_commit(const char *path, int fd,
 			temp[at] = hex[byte >> 4];
 			temp[at + 1] = hex[byte & 15];
 		}
-		pg_redo_digest(header, image, image_size,
-			header + PG_REDO_DIGEST_AT);
-		pg_redo_seal(header + PG_REDO_DIGEST_AT, record.seal);
-		record.seal_at = PG_REDO_HEADER_SIZE + image_size;
 		int flags = O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
 
 		record.fd = openat(location.parent, temp, flags, 0600);
 		if (record.fd < 0)
 			return pg_redo_io(&native_code);
 		temp_created = true;
-		status = pg_redo_write(record.fd, 0, header, sizeof(header),
+		if (id) {
+			memcpy(header + PG_PREPARE_ID_AT, id->bytes,
+				sizeof(id->bytes));
+			pg_wire_u64(header + PG_PREPARE_ORIGINAL_EOF_AT,
+				original_eof);
+			status = pg_redo_original_hash(fd, original_eof,
+				header + PG_PREPARE_ORIGINAL_HASH_AT,
+				&native_code);
+			if (status == PG_OK)
+				status = pg_redo_write(fd, token_at,
+					header + 48,
+					PG_HOGG_REDO_TOKEN_SIZE, &native_code);
+			if (status != PG_OK)
+				return status;
+			if (fsync(fd))
+				return pg_redo_io(&native_code);
+			status = pg_redo_target(&location, fd, identity,
+				&target, &native_code);
+			if (status != PG_OK)
+				return status;
+			pg_wire_u64(header + PG_PREPARE_MTIME_AT,
+				(uint64_t)target.st_mtime);
+			pg_wire_u32(header + PG_PREPARE_MTIME_NSEC_AT,
+				pg_redo_mtime_nsec(&target));
+		}
+		pg_redo_digest(header, digest_at, image, image_size,
+			header + digest_at);
+		pg_redo_seal(header + digest_at, record.seal);
+		record.seal_at = header_size + image_size;
+		status = pg_redo_write(record.fd, 0, header, header_size,
 			&native_code);
 		if (status == PG_OK)
-			status = pg_redo_write(record.fd, sizeof(header), image,
+			status = pg_redo_write(record.fd, header_size, image,
 				image_size, &native_code);
-		if (status == PG_OK)
+		if (status == PG_OK && !id)
 			status = pg_redo_write(fd, token_at, header + 48,
 				PG_HOGG_REDO_TOKEN_SIZE, &native_code);
 		if (status != PG_OK)
 			return status;
-		if (fsync(fd) || fsync(record.fd))
+		if ((!id && fsync(fd)) || fsync(record.fd))
 			return pg_redo_io(&native_code);
-		status = pg_redo_target(&location, fd, identity, &target,
+		struct stat ready;
+
+		status = pg_redo_target(&location, fd, identity, &ready,
 			&native_code);
 		if (status != PG_OK)
 			return status;
-		if (target.st_nlink != 1)
+		if (ready.st_nlink != 1)
 			return PG_CONFLICT;
-		if ((uint64_t)target.st_size !=
-			token_at + PG_HOGG_REDO_TOKEN_SIZE)
+		if ((uint64_t)ready.st_size !=
+			token_at + PG_HOGG_REDO_TOKEN_SIZE ||
+			(id && !pg_native_stat_same(&target, &ready)))
 			return PG_STALE;
-		if (pg_redo_select(location.parent, temp, location.marker)) {
-			int code = errno;
-			struct stat opened, named;
-
-			if (!fstat(record.fd, &opened) &&
-				!fstatat(location.parent, location.marker,
-					&named, AT_SYMLINK_NOFOLLOW) &&
-				pg_native_stat_same(&opened, &named)) {
-				native_code = code;
+		status = pg_redo_select_record(&location, temp, &record,
+			&native_code);
+		if (status != PG_OK) {
+			if (status == PG_INDETERMINATE)
 				cause = PG_IO;
-				return PG_INDETERMINATE;
-			}
-			native_code = code;
-			return code == EEXIST ? PG_RECOVERY_REQUIRED : PG_IO;
+			if (status == PG_EXISTS)
+				return id ? PG_BUSY : PG_RECOVERY_REQUIRED;
+			return status;
 		}
 #ifndef _WIN32
 		if (unlinkat(location.parent, temp, 0))
@@ -676,6 +944,8 @@ pg_status pg_hogg_redo_commit(const char *path, int fd,
 			cause = pg_redo_io(&native_code);
 			return PG_INDETERMINATE;
 		}
+		if (id)
+			return PG_OK;
 		pg_hogg_redo redo = {(uint8_t *)image, image_size, 0};
 
 		return pg_redo_apply(&location, &record, fd, &redo,
@@ -690,27 +960,93 @@ pg_status pg_hogg_redo_commit(const char *path, int fd,
 
 	if (status == PG_OK && closed != PG_OK) {
 		cause = PG_IO;
-		status = PG_COMMITTED;
+		status = id ? PG_INDETERMINATE : PG_COMMITTED;
 	}
 	if (status == PG_OK && temp_cleanup) {
 		native_code = temp_cleanup;
 		cause = PG_IO;
-		status = PG_COMMITTED;
+		status = id ? PG_INDETERMINATE : PG_COMMITTED;
 	}
 	return pg_redo_result(status, cause == PG_OK ? status : cause,
 		native_code, error);
+}
+
+pg_status pg_hogg_redo_commit(const char *path, int fd,
+	const struct stat *identity, const uint8_t *image, size_t image_size,
+	uint64_t token_at, pg_error *error)
+{
+	return pg_redo_save(path, fd, identity, image, image_size, token_at,
+		0, NULL, error);
+}
+
+pg_status pg_hogg_prepare_save(const char *path, int fd,
+	const struct stat *identity, uint64_t original_eof,
+	const uint8_t *image, size_t image_size, uint64_t token_at,
+	const pg_hogg_transaction_id *id, pg_error *error)
+{
+	if (!pg_transaction_id_valid(id) || original_eof > token_at)
+		return pg_result(PG_INVALID, error);
+	return pg_redo_save(path, fd, identity, image, image_size, token_at,
+		original_eof, id, error);
+}
+
+static pg_status pg_redo_check_named_record(const pg_redo_location *location,
+	const char *name, const pg_redo_record *record, int *native_code)
+{
+	struct stat opened, named;
+
+	if (fstat(record->fd, &opened))
+		return pg_redo_io(native_code);
+	if (fstatat(location->parent, name, &named, AT_SYMLINK_NOFOLLOW))
+		return errno == ENOENT ? PG_NOT_FOUND : pg_redo_io(native_code);
+	return pg_native_stat_same(&opened, &named) ? PG_OK : PG_STALE;
+}
+
+/* POSIX selection creates a second link. The selected name must be durable
+ * before we drop the prepare name or touch live metadata. */
+static pg_status pg_redo_drop_prepared_alias(const pg_redo_location *location,
+	const pg_redo_record *record, int *native_code)
+{
+	if (!record->prepared)
+		return PG_OK;
+	char *name = NULL;
+	pg_status status = pg_redo_name(location->archive, &name, true);
+
+	if (status != PG_OK)
+		return status;
+	status = pg_redo_check_named_record(location, name, record,
+		native_code);
+	if (status == PG_OK && unlinkat(location->parent, name, 0))
+		status = pg_redo_io(native_code);
+	free(name);
+	return status == PG_NOT_FOUND ? PG_OK : status;
+}
+
+static pg_status pg_redo_apply_selected(const pg_redo_location *location,
+	const pg_redo_record *record, int fd, const pg_hogg_redo *redo,
+	bool newly_selected, int *native_code, pg_status *cause)
+{
+	if (!redo->applied && fsync(location->parent)) {
+		*cause = pg_redo_io(native_code);
+		return newly_selected ? PG_INDETERMINATE : PG_RECOVERY_REQUIRED;
+	}
+	*cause = pg_redo_drop_prepared_alias(location, record, native_code);
+	if (*cause != PG_OK)
+		return redo->applied ? PG_COMMITTED : PG_RECOVERY_REQUIRED;
+	return pg_redo_apply(location, record, fd, redo, native_code, cause);
 }
 
 pg_status pg_hogg_redo_recover(const char *path, int fd,
 	const struct stat *identity, pg_error *error)
 {
 	int native_code = 0;
-	pg_status status = pg_redo_probe(path, &native_code);
+	pg_status status = pg_hogg_redo_probe(path, &native_code);
 
 	if (status != PG_OK)
 		return pg_native_result(status, native_code, error);
 	pg_redo_location location = {-1, NULL, NULL};
-	pg_redo_record record = {-1, 0, {}};
+	pg_redo_record record = {};
+	record.fd = -1;
 	pg_hogg_redo redo = {};
 	pg_status cause = PG_OK;
 
@@ -718,13 +1054,9 @@ pg_status pg_hogg_redo_recover(const char *path, int fd,
 	if (status == PG_OK)
 		status = pg_redo_load(&location, fd, identity, O_RDWR,
 			&record, &redo, &native_code);
-	if (status == PG_OK && !redo.applied && fsync(location.parent)) {
-		cause = pg_redo_io(&native_code);
-		status = PG_RECOVERY_REQUIRED;
-	}
 	if (status == PG_OK)
-		status = pg_redo_apply(&location, &record, fd, &redo,
-			&native_code, &cause);
+		status = pg_redo_apply_selected(&location, &record, fd, &redo,
+			false, &native_code, &cause);
 	free(redo.image);
 	pg_status closed = pg_redo_close(&location, record.fd, status,
 		&native_code);
@@ -735,4 +1067,225 @@ pg_status pg_hogg_redo_recover(const char *path, int fd,
 	}
 	return pg_redo_result(status, cause == PG_OK ? status : cause,
 		native_code, error);
+}
+
+static pg_status pg_prepared_lock(pg_context *context, const char *path,
+	pg_redo_location *location, int *fd, struct stat *identity,
+	int *native_code)
+{
+	pg_status status = PG_OK;
+	char *absolute = pg_native_absolute(path, &status, native_code);
+
+	if (!absolute)
+		return status;
+	status = pg_native_parent_open(absolute, 0, &location->parent,
+		&location->archive, native_code);
+	free(absolute);
+	if (status != PG_OK)
+		return status;
+	status = pg_redo_name(location->archive, &location->marker, false);
+	if (status != PG_OK)
+		return status;
+	struct stat named;
+
+	if (fstatat(location->parent, location->archive, &named,
+			AT_SYMLINK_NOFOLLOW))
+		return errno == ENOENT ? PG_NOT_FOUND : pg_redo_io(native_code);
+	if (!S_ISREG(named.st_mode) || named.st_nlink != 1)
+		return PG_CONFLICT;
+	int flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC;
+#ifdef O_NONBLOCK
+	flags |= O_NONBLOCK;
+#endif
+	*fd = openat(location->parent, location->archive, flags);
+	if (*fd < 0) {
+		*native_code = errno;
+		return errno == EACCES || errno == EROFS ? PG_READ_ONLY : PG_IO;
+	}
+	if (fstat(*fd, identity))
+		return pg_redo_io(native_code);
+	if (!pg_native_stat_same(&named, identity))
+		return PG_STALE;
+	for (pg_source *source = context->sources; source;
+			source = source->next_in_context) {
+		if (source->identity.st_dev == identity->st_dev &&
+			source->identity.st_ino == identity->st_ino)
+			return PG_BUSY;
+	}
+	status = pg_native_writer_lease(*fd, native_code);
+	if (status != PG_OK)
+		return status;
+	struct stat locked;
+
+	status = pg_redo_target(location, *fd, identity, &locked, native_code);
+	if (status != PG_OK)
+		return status;
+	if (!pg_native_stat_same(identity, &locked))
+		return PG_STALE;
+	return locked.st_nlink == 1 ? PG_OK : PG_CONFLICT;
+}
+
+static pg_status pg_prepared_discard_locked(
+	const pg_redo_location *location, const pg_redo_record *record,
+	int fd, const struct stat *identity, int *native_code, pg_status *cause)
+{
+	if (unlinkat(location->parent, location->marker, 0))
+		return pg_redo_io(native_code);
+	if (fsync(location->parent)) {
+		*cause = pg_redo_io(native_code);
+		return PG_INDETERMINATE;
+	}
+	struct stat current;
+
+	*cause = pg_redo_target(location, fd, identity, &current, native_code);
+	if (*cause == PG_OK && !pg_native_stat_same(identity, &current))
+		*cause = PG_STALE;
+	if (*cause == PG_OK && current.st_nlink != 1)
+		*cause = PG_CONFLICT;
+	if (*cause == PG_OK)
+		*cause = pg_native_truncate(fd, record->original_eof,
+			native_code);
+	if (*cause == PG_OK && fsync(fd))
+		*cause = pg_redo_io(native_code);
+	return *cause == PG_OK ? PG_OK : PG_COMMITTED;
+}
+
+enum pg_transaction_action { PG_APPLY, PG_DISCARD, PG_CHECK };
+
+static pg_status pg_prepared_finish_locked(const pg_redo_location *location,
+	int fd, const struct stat *identity,
+	const pg_hogg_transaction_id *id, pg_transaction_action action,
+	pg_redo_record *record, pg_hogg_redo *redo,
+	int *native_code, pg_status *cause, pg_hogg_transaction_info *info)
+{
+	pg_status status = pg_redo_load(location, fd, identity, O_RDWR,
+		record, redo, native_code);
+
+	if (status == PG_OK) {
+		if (!record->prepared)
+			return PG_RECOVERY_REQUIRED;
+		if (memcmp(record->id.bytes, id->bytes, sizeof(id->bytes)))
+			return PG_CONFLICT;
+		if (action == PG_CHECK) {
+			info->state = PG_HOGG_TRANSACTION_SELECTED;
+			return PG_OK;
+		}
+		return action == PG_APPLY ? pg_redo_apply_selected(location,
+			record, fd, redo, false, native_code, cause) :
+			PG_RECOVERY_REQUIRED;
+	}
+	if (status != PG_NOT_FOUND)
+		return status;
+	char *name = NULL;
+
+	status = pg_redo_name(location->archive, &name, true);
+	if (status != PG_OK)
+		return status;
+	pg_redo_location prepared = {
+		location->parent, location->archive, name};
+	status = pg_redo_load(&prepared, fd, identity, O_RDWR, record, redo,
+		native_code, true);
+	if (status == PG_OK &&
+		memcmp(record->id.bytes, id->bytes, sizeof(id->bytes)))
+		status = PG_CONFLICT;
+	if (status == PG_OK)
+		status = pg_redo_check_named_record(&prepared, name, record,
+			native_code);
+	struct stat current = {};
+
+	if (status == PG_OK)
+		status = pg_redo_target(location, fd, identity, &current,
+			native_code);
+	if (status == PG_OK && !pg_native_stat_same(identity, &current))
+		status = PG_STALE;
+	if (status == PG_OK && current.st_nlink != 1)
+		status = PG_CONFLICT;
+	if (status == PG_OK && action == PG_CHECK)
+		info->state = PG_HOGG_TRANSACTION_PREPARED;
+	if (status == PG_OK && action == PG_DISCARD)
+		status = pg_prepared_discard_locked(&prepared, record, fd,
+			identity, native_code, cause);
+	else if (status == PG_OK && action == PG_APPLY) {
+		status = pg_redo_select_record(location, name, record,
+			native_code);
+		if (status == PG_OK)
+			status = pg_redo_apply_selected(location, record, fd,
+				redo, true, native_code, cause);
+		else if (status == PG_INDETERMINATE)
+			*cause = PG_IO;
+		else if (status == PG_EXISTS)
+			status = PG_RECOVERY_REQUIRED;
+	}
+	free(name);
+	return status;
+}
+
+static pg_status pg_transaction_finish(pg_context *context, const char *path,
+	const pg_hogg_transaction_id *id, pg_transaction_action action,
+	pg_hogg_transaction_info *info, pg_error *error)
+{
+	if (!context || !path || !*path || !pg_transaction_id_valid(id))
+		return pg_result(PG_INVALID, error);
+	pg_context_lock(context);
+	pg_redo_location location = {-1, NULL, NULL};
+	pg_redo_record record = {};
+	record.fd = -1;
+	pg_hogg_redo redo = {};
+	struct stat identity;
+	int fd = -1, native_code = 0;
+	pg_status cause = PG_OK;
+	pg_status status = pg_prepared_lock(context, path, &location, &fd,
+		&identity, &native_code);
+
+	if (status == PG_OK) {
+		status = pg_prepared_finish_locked(&location, fd, &identity,
+			id, action, &record, &redo, &native_code, &cause, info);
+		if (action == PG_CHECK && status == PG_NOT_FOUND &&
+			record.fd < 0)
+			status = PG_OK;
+	}
+	free(redo.image);
+	if (fd >= 0 && close(fd) && status == PG_OK) {
+		cause = pg_redo_io(&native_code);
+		status = action == PG_CHECK ? PG_IO : PG_COMMITTED;
+	}
+	pg_status closed = pg_redo_close(&location, record.fd, status,
+		&native_code);
+
+	if (status == PG_OK && closed != PG_OK) {
+		cause = closed;
+		status = action == PG_CHECK ? closed : PG_COMMITTED;
+	}
+	pg_context_unlock(context);
+	return pg_redo_result(status, cause == PG_OK ? status : cause,
+		native_code, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_transaction_inspect(pg_context *context,
+	const char *path, const pg_hogg_transaction_id *id,
+	pg_hogg_transaction_info *out, pg_error *error)
+{
+	if (!out)
+		return pg_result(PG_INVALID, error);
+	*out = {};
+	pg_hogg_transaction_info info = {};
+	pg_status status = pg_transaction_finish(context, path, id, PG_CHECK,
+		&info, error);
+
+	if (status == PG_OK)
+		*out = info;
+	return status;
+}
+
+PG_API pg_status PG_CALL pg_hogg_transaction_discard(pg_context *context,
+	const char *path, const pg_hogg_transaction_id *id, pg_error *error)
+{
+	return pg_transaction_finish(context, path, id, PG_DISCARD, NULL,
+		error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_transaction_apply(pg_context *context,
+	const char *path, const pg_hogg_transaction_id *id, pg_error *error)
+{
+	return pg_transaction_finish(context, path, id, PG_APPLY, NULL, error);
 }

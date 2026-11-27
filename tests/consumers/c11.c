@@ -3,6 +3,7 @@
 
 _Static_assert(sizeof(pg_status) == sizeof(int32_t), "status ABI");
 _Static_assert(sizeof(pg_id) == sizeof(uint64_t), "identity ABI");
+_Static_assert(sizeof(pg_hogg_transaction_id) == 16, "transaction ID ABI");
 
 static int header_cache_contract(void)
 {
@@ -98,9 +99,19 @@ int piggle_c11_contract(void)
 	pg_hogg_batch *batch = NULL;
 	pg_hogg_scan *scan = NULL;
 
+	pg_hogg_transaction_id prepared = {{1}};
 	pg_hogg_named_edit named = {PG_HOGG_ADD, "a", &stored};
+	pg_hogg_transaction_info transaction = {0};
 
-	if (pg_hogg_batch_begin_named(NULL, "invalid", PG_CHECKSUM_LOGICAL,
+	if (pg_hogg_batch_prepare(NULL, &prepared, &contract_error) !=
+			PG_INVALID ||
+		pg_hogg_transaction_apply(NULL, "invalid", &prepared,
+			&contract_error) != PG_INVALID ||
+		pg_hogg_transaction_discard(NULL, "invalid", &prepared,
+			&contract_error) != PG_INVALID ||
+		pg_hogg_transaction_inspect(NULL, "invalid", &prepared,
+			&transaction, &contract_error) != PG_INVALID ||
+		pg_hogg_batch_begin_named(NULL, "invalid", PG_CHECKSUM_LOGICAL,
 			&named, 1, &batch, &contract_error) != PG_INVALID ||
 		batch ||
 		pg_hogg_batch_close(&batch, &contract_error) != PG_OK ||
