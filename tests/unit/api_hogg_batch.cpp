@@ -1,4 +1,5 @@
 #include "../api_test.hpp"
+#include <chrono>
 #include <fstream>
 #ifdef __linux__
 #include <sys/wait.h>
@@ -1011,6 +1012,7 @@ TEST_F(ApiHoggBatch, CheckpointsPartialStoredWritesAndDeferredHeaders)
 	EXPECT_EQ(PG_HOGG_TRANSACTION_STAGING, transaction.state);
 	EXPECT_EQ(1u, transaction.progress.completed);
 	EXPECT_EQ(1u, transaction.progress.partial_bytes);
+	EXPECT_EQ(0, transaction.unchanged_since_checkpoint);
 
 	ASSERT_EQ(PG_OK, pg_source_open(context, "batch.hogg", NULL,
 		&source, NULL));
@@ -1056,6 +1058,7 @@ TEST_F(ApiHoggBatch, CheckpointsPartialStoredWritesAndDeferredHeaders)
 	EXPECT_EQ(PG_HOGG_TRANSACTION_PREPARED, transaction.state);
 	EXPECT_EQ(0u, transaction.progress.completed);
 	EXPECT_EQ(0u, transaction.progress.partial_bytes);
+	EXPECT_EQ(0, transaction.unchanged_since_checkpoint);
 	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, "batch.hogg",
 		&prepared_id, NULL));
 	ASSERT_EQ(PG_OK, pg_source_open(context, "batch.hogg", NULL, &source,
@@ -1108,6 +1111,34 @@ TEST_F(ApiHoggBatch, SessionDiscardsAndRejectsChangedPlanAndId)
 	EXPECT_EQ(PG_HOGG_TRANSACTION_STAGING, transaction.state);
 	EXPECT_EQ(0u, transaction.progress.completed);
 	EXPECT_EQ(0u, transaction.progress.partial_bytes);
+#ifdef __linux__
+	EXPECT_EQ(1, transaction.unchanged_since_checkpoint);
+	const auto timestamp = std::filesystem::last_write_time("batch.hogg");
+	struct stat checkpoint;
+
+	ASSERT_EQ(0, stat("batch.hogg", &checkpoint));
+	std::filesystem::last_write_time("batch.hogg",
+		timestamp - std::chrono::seconds(2));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(context, "batch.hogg",
+		&prepared_id, &transaction, NULL));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_STAGING, transaction.state);
+	EXPECT_EQ(0, transaction.unchanged_since_checkpoint);
+	std::filesystem::last_write_time("batch.hogg", timestamp);
+	struct stat restored;
+
+	ASSERT_EQ(0, stat("batch.hogg", &restored));
+	ASSERT_EQ(checkpoint.st_mtim.tv_sec, restored.st_mtim.tv_sec);
+	ASSERT_EQ(checkpoint.st_mtim.tv_nsec, restored.st_mtim.tv_nsec);
+	/* A filesystem can timestamp both writes in the same clock tick. */
+	const int same_change_time =
+		checkpoint.st_ctim.tv_sec == restored.st_ctim.tv_sec &&
+		checkpoint.st_ctim.tv_nsec == restored.st_ctim.tv_nsec;
+
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(context, "batch.hogg",
+		&prepared_id, &transaction, NULL));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_STAGING, transaction.state);
+	EXPECT_EQ(same_change_time, transaction.unchanged_since_checkpoint);
+#endif
 	pg_source_options options = {PG_HOGG10, PG_WRITE, PG_CHECKSUM_LOGICAL};
 
 	EXPECT_EQ(PG_BUSY, pg_source_open(context, "batch.hogg", &options,

@@ -120,12 +120,16 @@ enum {
 	PG_HOGG_TRANSACTION_SELECTED
 };
 
-/* Progress describes a staging transaction. Other states report zero
- * progress. It does not verify payload integrity.
+/* Progress and unchanged_since_checkpoint describe a staging transaction.
+ * unchanged_since_checkpoint is one only when native length and change/
+ * modification timestamps match. Zero indicates additional writes or an
+ * observation that cannot establish stability. Other states report zero
+ * for both fields. Neither field verifies payload integrity.
  */
 typedef struct pg_hogg_transaction_info {
 	uint32_t state;
 	pg_hogg_batch_progress progress;
+	int unchanged_since_checkpoint;
 } pg_hogg_transaction_info;
 
 /* Inspect a pending transaction on a regular, singly linked HOGG under a
@@ -134,7 +138,7 @@ typedef struct pg_hogg_transaction_info {
  * A different ID returns CONFLICT. Malformed records return their validation
  * error. A selected redo without a transaction ID returns RECOVERY_REQUIRED.
  * No publication or cleanup. out required and zeroed on error, other inputs
- * borrow through return. Progress does not verify payloads.
+ * borrow through return. Observation and progress do not verify payloads.
  */
 PG_API pg_status PG_CALL pg_hogg_transaction_inspect(pg_context *context,
 		const char *archive, const pg_hogg_transaction_id *id,
