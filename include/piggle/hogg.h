@@ -20,6 +20,8 @@ typedef struct pg_hogg_transaction_id {
  * For input, supply resolved values when the donor rows reference them.
  * Batch creation copies the rows and spans and assigns all destination IDs
  * and offsets. The rows determine lengths, encoding, timestamp, and digest.
+ * Batch plans may declare a cached header size and leave its pointer NULL
+ * to supply those bytes before finishing the corresponding writer.
  */
 typedef struct pg_hogg_record {
 	uint8_t file[32];
@@ -44,8 +46,8 @@ typedef struct pg_hogg_edit {
  * Duplicate normalized names are INVALID. REMOVE requires NULL options;
  * other edits require stored-write options with the archive checksum domain.
  * Replacement preserves original_name; an override is INVALID. ADD may
- * supply an original_name normalizing to name. A cached header requires
- * its bytes at batch creation.
+ * supply an original_name normalizing to name. A nonzero cached_header_size
+ * with NULL bytes declares a deferred header for the corresponding writer.
  * The ordinary stored-write metadata and format limits apply. Caller accepts
  * the stored payload. Physical edits remain available for exact slot selection.
  */
@@ -79,16 +81,136 @@ PG_API pg_status PG_CALL pg_hogg_batch_begin_named(pg_context *context,
 		const pg_hogg_named_edit *edits, size_t count,
 		pg_hogg_batch **out, pg_error *error);
 
+/* The completed count excludes removals. partial_bytes describes the
+ * durable prefix of the next stored payload, or zero at the end.
+ */
+typedef struct pg_hogg_batch_progress {
+	size_t completed;
+	uint64_t partial_bytes;
+} pg_hogg_batch_progress;
+
+/* Create or resume an unselected session. A resume must supply the same
+ * ID and an equivalent ordered edit plan. The existing archive and an
+ * adjacent progress record bind the session; foreign state is rejected.
+ * Requires an exclusive writer lease as for ordinary begin. Out is NULL
+ * and progress is zero on error. Ordinary begin and normal writers return
+ * BUSY when a session exists. Leave all other writers out, even between
+ * resumptions.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_open_session(pg_context *context,
+		const char *archive, uint32_t checksum_domain,
+		const pg_hogg_edit *edits, size_t count,
+		const pg_hogg_transaction_id *id, pg_hogg_batch **out,
+		pg_hogg_batch_progress *progress, pg_error *error);
+
+/* Create or resume a persistent batch using named edits. Names and metadata
+ * follow pg_hogg_batch_begin_named; the persistent ID, equivalent ordered
+ * plan, lease, progress and output contracts follow open_session.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_open_named_session(pg_context *context,
+		const char *archive, uint32_t checksum_domain,
+		const pg_hogg_named_edit *edits, size_t count,
+		const pg_hogg_transaction_id *id, pg_hogg_batch **out,
+		pg_hogg_batch_progress *progress, pg_error *error);
+
+enum {
+	PG_HOGG_TRANSACTION_ABSENT = 0,
+	PG_HOGG_TRANSACTION_STAGING,
+	PG_HOGG_TRANSACTION_PREPARED,
+	PG_HOGG_TRANSACTION_SELECTED
+};
+
+/* Progress describes a staging transaction. Other states report zero
+ * progress. It does not verify payload integrity.
+ */
+typedef struct pg_hogg_transaction_info {
+	uint32_t state;
+	pg_hogg_batch_progress progress;
+} pg_hogg_transaction_info;
+
+/* Inspect a pending transaction on a regular, singly linked HOGG under a
+ * short exclusive writer lease. No record returns OK with ABSENT. Matching
+ * prepared or selected records take precedence over a staging checkpoint.
+ * A different ID returns CONFLICT. Malformed records return their validation
+ * error. A selected redo without a transaction ID returns RECOVERY_REQUIRED.
+ * No publication or cleanup. out required and zeroed on error, other inputs
+ * borrow through return. Progress does not verify payloads.
+ */
+PG_API pg_status PG_CALL pg_hogg_transaction_inspect(pg_context *context,
+		const char *archive, const pg_hogg_transaction_id *id,
+		pg_hogg_transaction_info *out, pg_error *error);
+
+typedef struct pg_hogg_batch_usage {
+	uint64_t archive_growth;
+	uint64_t relocated_bytes;
+	uint64_t metadata_bytes;
+} pg_hogg_batch_usage;
+
+/* Measure the planned logical growth, copied original extent bytes and
+ * maximum adjacent session/redo file bytes. archive_growth includes the
+ * publication token. metadata_bytes excludes metadata in the archive.
+ * Outputs do not predict filesystem block allocation. out is required.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_measure(const pg_hogg_batch *batch,
+		pg_hogg_batch_usage *out, pg_error *error);
+
+/* Sync writes and commit one progress checkpoint. A current writer may
+ * be open. INDETERMINATE requires closing and reopening the session.
+ * Completed payloads have the same caller verification contract as
+ * ordinary batch writes. A partial payload must be verified before
+ * finishing it. Closing a session retains its last durable checkpoint.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_checkpoint(pg_hogg_batch *batch,
+		pg_error *error);
+
+/* Read accepted stored bytes from an available staged payload. Index counts
+ * non-removal edits in writer order. Completed payloads expose their full
+ * stored size; the next exposes its accepted prefix (ordinary batches only
+ * while its writer is open). Future or out-of-range indices return NOT_FOUND.
+ * Offset is payload-relative, at most the accepted length. Positive read
+ * at end returns END; zero capacity permits NULL buffer and returns OK.
+ * bytes required and cleared on error. Serialize with the batch and writer;
+ * the operation performs no payload integrity verification.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_read_staged(pg_hogg_batch *batch,
+		size_t payload_index, uint64_t offset, void *buffer,
+		size_t capacity, size_t *bytes, pg_error *error);
+
+/* Reset the next payload to zero and checkpoint the new progress. Close
+ * its writer before calling. Earlier completed entries are retained.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_restart_entry(pg_hogg_batch *batch,
+		pg_error *error);
+
+/* Supply a deferred cached header for the current batch writer. Exactly
+ * the declared size is required. Data borrows only through return. Repeat
+ * after reopening a partial entry. Completed entries retain their headers
+ * with their durable progress; prepare requires all entries finished.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_set_cached_header(pg_hogg_batch *batch,
+		const void *data, size_t size, pg_error *error);
+
+/* Read stored bytes from a live pre-batch physical slot under its lease.
+ * Offset is payload-relative. A positive read at end returns END. bytes
+ * is required. Slot data is not checked against a digest.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_read_original(pg_hogg_batch *batch,
+		uint32_t slot, uint64_t offset, void *buffer, size_t capacity,
+		size_t *bytes, pg_error *error);
+
 /* Open the next non-removal edit in input order. Payload bytes are already
  * accepted by the caller, as for the stored builder writer. Use ordinary
  * write/finish/close. Finish seals exactly the declared stored size. Close
- * without finish permits retry of that entry. Close before opening another
+ * without finish permits retry of that entry. Session writers retain the
+ * accepted prefix and reopen at its end. Close before opening another
  * writer. END means every payload was staged. out is NULL on failure/END.
  */
 PG_API pg_status PG_CALL pg_hogg_batch_open_writer(pg_hogg_batch *batch,
 		pg_writer **out, pg_error *error);
 
-/* Require all payloads sealed and the writer closed. Make the redo durable,
+/* Commit an ordinary batch; persistent sessions use prepare and
+ * pg_hogg_transaction_apply (commit returns CONFLICT for a session).
+ * Require all payloads sealed and the writer closed. Make the redo durable,
  * install the entire batch and complete the redo. After an accepted commit
  * attempt, only close is allowed. RECOVERY_REQUIRED means the batch must
  * roll forward, INDETERMINATE means redo selection was uncertain, and
@@ -99,6 +221,9 @@ PG_API pg_status PG_CALL pg_hogg_batch_commit(pg_hogg_batch *batch,
 
 /* Seal a durable, unpublished batch. Require all payloads finished and the
  * writer closed. Borrow id through return. Old metadata remains readable.
+ * An ordinary batch requires a nonzero ID. A persistent session accepts
+ * NULL to use its own ID, or the matching explicit ID; a different ID
+ * returns CONFLICT. Preparing a session retires its checkpoint.
  * An accepted attempt leaves batch close-only, including on failure.
  * Close releases the lease. After INDETERMINATE, resolve the ID using the
  * caller's durable decision. Apply or discard the prepare explicitly. */
@@ -107,37 +232,17 @@ PG_API pg_status PG_CALL pg_hogg_batch_prepare(pg_hogg_batch *batch,
 
 /* Release ownership, without implicit commit. A live writer returns BUSY.
  * NULL *batch succeeds. Before a publication attempt, reclaim the batch's
- * append if the archive still matches. Cleanup can report an error after
- * consuming the handle. Prepared data survives close.
+ * append if the archive still matches, except in a persistent session.
+ * Cleanup can report an error after consuming the handle. Prepared data
+ * and session checkpoints survive close.
  */
 PG_API pg_status PG_CALL pg_hogg_batch_close(pg_hogg_batch **batch,
 		pg_error *error);
 
-enum {
-	PG_HOGG_TRANSACTION_ABSENT = 0,
-	PG_HOGG_TRANSACTION_PREPARED = 2,
-	PG_HOGG_TRANSACTION_SELECTED
-};
-
-typedef struct pg_hogg_transaction_info {
-	uint32_t state;
-} pg_hogg_transaction_info;
-
-/* Inspect a pending transaction on a regular, singly linked HOGG under a
- * short exclusive writer lease. No record returns OK with ABSENT.
- * A different ID returns CONFLICT. Malformed records return their validation
- * error. A selected redo without a transaction ID returns RECOVERY_REQUIRED.
- * No publication or cleanup. out required and zeroed on error, other inputs
- * borrow through return.
- */
-PG_API pg_status PG_CALL pg_hogg_transaction_inspect(pg_context *context,
-		const char *archive, const pg_hogg_transaction_id *id,
-		pg_hogg_transaction_info *out, pg_error *error);
-
 /* Publish a matching prepared transaction or recover a matching selected
  * transaction. Require a regular, singly linked HOGG and its exclusive
  * writer lease. Borrow inputs through return. Retire the record after
- * successful apply. Absent -> NOT_FOUND. Verify archive
+ * successful apply. Staging -> BUSY; absent -> NOT_FOUND. Verify archive
  * contents when the record is absent to determine whether an earlier apply
  * finished. Different ID -> CONFLICT. Selection makes the edit irrevocable.
  * The caller must coordinate any other archives.
@@ -146,12 +251,12 @@ PG_API pg_status PG_CALL pg_hogg_transaction_apply(pg_context *context,
 		const char *archive, const pg_hogg_transaction_id *id,
 		pg_error *error);
 
-/* Discard a matching unselected prepared transaction and reclaim its
- * unpublished tail. An absent transaction returns NOT_FOUND. Selected
+/* Discard a matching unselected staging or prepared transaction and reclaim
+ * its unpublished tail. An absent transaction returns NOT_FOUND. Selected
  * work returns RECOVERY_REQUIRED; a different ID returns CONFLICT. Require
- * a regular, singly linked HOGG and its exclusive writer lease. Borrow
- * inputs through return. If prepared retirement succeeds and reclamation
- * fails, use pg_hogg_trim_tail after recovery.
+ * a regular, singly linked HOGG and its exclusive writer lease. Borrow inputs
+ * through return. If prepared retirement succeeds and reclamation fails,
+ * use pg_hogg_trim_tail after recovery.
  */
 PG_API pg_status PG_CALL pg_hogg_transaction_discard(pg_context *context,
 		const char *archive, const pg_hogg_transaction_id *id,

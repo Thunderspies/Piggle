@@ -1061,16 +1061,9 @@ THEN("^the damaged original remains byte for byte intact$")
 
 constexpr pg_hogg_transaction_id acceptance_prepare_id = {{0x61, 0x70}};
 
-GIVEN("^a HOGG update has been durably prepared$")
+static pg_hogg_record acceptance_replacement()
 {
-	[[maybe_unused]] World &w = world();
-
-	w.archive("archive", {{"a", "old"}}, PG_HOGG10);
-	ASSERT_EQ(PG_OK, pg_source_close(&w.sources.at("archive"), &w.error));
 	pg_hogg_record record = {};
-	pg_hogg_batch *batch = nullptr;
-	pg_writer *writer = nullptr;
-	size_t bytes = 0;
 
 	record.file[8] = 3;
 	memcpy(record.file + 16, "\x22\xaf\x64\x5d", 4);
@@ -1079,6 +1072,20 @@ GIVEN("^a HOGG update has been durably prepared$")
 	memset(record.ea + 4, 0xff, 4);
 	record.has_ea = 1;
 	record.name = "a";
+	return record;
+}
+
+GIVEN("^a HOGG update has been durably prepared$")
+{
+	[[maybe_unused]] World &w = world();
+
+	w.archive("archive", {{"a", "old"}}, PG_HOGG10);
+	ASSERT_EQ(PG_OK, pg_source_close(&w.sources.at("archive"), &w.error));
+	pg_hogg_record record = acceptance_replacement();
+	pg_hogg_batch *batch = nullptr;
+	pg_writer *writer = nullptr;
+	size_t bytes = 0;
+
 	const pg_hogg_edit edit = {PG_HOGG_REPLACE, 0, &record};
 
 	ASSERT_EQ(PG_OK, pg_hogg_batch_begin(w.context,
@@ -1094,7 +1101,59 @@ GIVEN("^a HOGG update has been durably prepared$")
 	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, &w.error));
 }
 
-WHEN("^I reopen the prepared HOGG for reading$")
+GIVEN("^a HOGG replacement has only a durable partial payload$")
+{
+	World &w = world();
+
+	w.archive("archive", {{"a", "old"}}, PG_HOGG10);
+	ASSERT_EQ(PG_OK, pg_source_close(&w.sources.at("archive"), &w.error));
+	pg_hogg_record record = acceptance_replacement();
+	pg_hogg_edit edit = {PG_HOGG_REPLACE, 0, &record};
+	pg_hogg_batch *batch = nullptr;
+	pg_hogg_batch_progress progress = {};
+	pg_writer *writer = nullptr;
+	size_t bytes = 0;
+
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_session(w.context,
+		w.paths.at("archive").c_str(), PG_CHECKSUM_LOGICAL, &edit,
+		1, &acceptance_prepare_id, &batch, &progress, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "n", 1, &bytes, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_checkpoint(batch, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "X", 1, &bytes, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, &w.error));
+}
+
+WHEN("^I resume the partial replacement and prepare it$")
+{
+	World &w = world();
+
+	ASSERT_EQ(PG_OK, pg_file_close(&w.file, &w.error));
+	ASSERT_EQ(PG_OK, pg_source_close(&w.sources.at("archive"), &w.error));
+	ASSERT_EQ(PG_OK, pg_context_close(&w.context, &w.error));
+	ASSERT_EQ(PG_OK, pg_context_open(&w.context, &w.error));
+	pg_hogg_record record = acceptance_replacement();
+	pg_hogg_edit edit = {PG_HOGG_REPLACE, 0, &record};
+	pg_hogg_batch *batch = nullptr;
+	pg_hogg_batch_progress progress = {};
+	pg_writer *writer = nullptr;
+	size_t bytes = 0;
+
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_session(w.context,
+		w.paths.at("archive").c_str(), PG_CHECKSUM_LOGICAL, &edit,
+		1, &acceptance_prepare_id, &batch, &progress, &w.error));
+	ASSERT_EQ(1u, progress.partial_bytes);
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "ew", 2, &bytes, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_finish(writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, &w.error));
+	ASSERT_EQ(PG_OK,
+		pg_hogg_batch_prepare(batch, &acceptance_prepare_id, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, &w.error));
+}
+
+WHEN("^I reopen the HOGG being updated for reading$")
 {
 	[[maybe_unused]] World &w = world();
 
@@ -1136,23 +1195,14 @@ THEN("^the replacement is visible and the prepare record is retired$")
 		w.paths.at("archive") + ".piggle-prepared"));
 	EXPECT_FALSE(std::filesystem::exists(
 		w.paths.at("archive") + ".piggle-redo"));
+	EXPECT_FALSE(std::filesystem::exists(
+		w.paths.at("archive") + ".piggle-batch"));
 }
 
-GIVEN("^a HOGG archive for a named batch$")
+static void open_acceptance_named_session(World &w, pg_hogg_batch **batch,
+	pg_hogg_batch_progress *progress)
 {
-	World &w = world();
-
-	w.archive("archive", {{"a", "old"}, {"drop", "deleted"}}, PG_HOGG10);
-	ASSERT_EQ(PG_OK, pg_source_close(&w.sources.at("archive"), &w.error));
-}
-
-WHEN("^I commit the named HOGG edits with stored headers$")
-{
-	World &w = world();
-	pg_hogg_batch *batch = nullptr;
-	pg_writer *writer = nullptr;
 	pg_stored_write_options options[2] = {};
-	size_t bytes = 0;
 
 	for (auto &entry : options) {
 		entry.logical_size = entry.stored_size = 3;
@@ -1161,27 +1211,123 @@ WHEN("^I commit the named HOGG edits with stored headers$")
 		entry.checksum_domain = PG_CHECKSUM_LOGICAL;
 		entry.cached_header_size = 1;
 	}
-	options[0].cached_header = "n";
-	options[1].cached_header = "a";
 	memcpy(options[0].digest, "\x22\xaf\x64\x5d", 4);
 	memcpy(options[1].digest, "\x90\x01\x50\x98", 4);
 	pg_hogg_named_edit edits[] = {{PG_HOGG_REMOVE, "drop", nullptr},
 		{PG_HOGG_REPLACE, "a", &options[0]},
 		{PG_HOGG_ADD, "b", &options[1]}};
 
-	ASSERT_EQ(PG_OK, pg_hogg_batch_begin_named(w.context,
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_named_session(w.context,
 		w.paths.at("archive").c_str(), PG_CHECKSUM_LOGICAL, edits,
-		sizeof(edits) / sizeof(edits[0]), &batch, &w.error));
+		sizeof(edits) / sizeof(edits[0]), &acceptance_prepare_id,
+		batch, progress, &w.error));
+}
+
+GIVEN("^a named HOGG transaction has checkpointed one complete and one "
+	"partial payload$")
+{
+	World &w = world();
+	pg_hogg_batch *batch = nullptr;
+	pg_hogg_batch_progress progress = {};
+	pg_writer *writer = nullptr;
+	size_t bytes = 0;
+
+	w.archive("archive", {{"a", "old"}, {"drop", "deleted"}}, PG_HOGG10);
+	ASSERT_EQ(PG_OK, pg_source_close(&w.sources.at("archive"), &w.error));
+	ASSERT_NO_FATAL_FAILURE(open_acceptance_named_session(w, &batch,
+		&progress));
+	ASSERT_EQ(0u, progress.completed);
+	ASSERT_EQ(0u, progress.partial_bytes);
 	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, &w.error));
 	ASSERT_EQ(PG_OK, pg_writer_write(writer, "new", 3, &bytes, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_set_cached_header(batch, "n", 1,
+		&w.error));
 	ASSERT_EQ(PG_OK, pg_writer_finish(writer, &w.error));
 	ASSERT_EQ(PG_OK, pg_writer_close(&writer, &w.error));
 	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, &w.error));
-	ASSERT_EQ(PG_OK, pg_writer_write(writer, "abc", 3, &bytes, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "a", 1, &bytes, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_checkpoint(batch, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "X", 1, &bytes, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_close(&writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, &w.error));
+}
+
+THEN("^the transaction reports its durable staging progress$")
+{
+	World &w = world();
+	pg_hogg_transaction_info info = {};
+
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(w.context,
+		w.paths.at("archive").c_str(), &acceptance_prepare_id, &info,
+		&w.error));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_STAGING, info.state);
+	EXPECT_EQ(1u, info.progress.completed);
+	EXPECT_EQ(1u, info.progress.partial_bytes);
+}
+
+static void reopen_named_context(World &w)
+{
+	ASSERT_EQ(PG_OK, pg_file_close(&w.file, &w.error));
+	ASSERT_EQ(PG_OK, pg_source_close(&w.sources.at("archive"), &w.error));
+	ASSERT_EQ(PG_OK, pg_context_close(&w.context, &w.error));
+	ASSERT_EQ(PG_OK, pg_context_open(&w.context, &w.error));
+}
+
+WHEN("^I resume the named transaction and read its staged payloads before "
+	"preparing it$")
+{
+	World &w = world();
+	pg_hogg_batch *batch = nullptr;
+	pg_hogg_batch_progress progress = {};
+	pg_writer *writer = nullptr;
+	char payload[3];
+	size_t bytes = 0;
+
+	ASSERT_NO_FATAL_FAILURE(reopen_named_context(w));
+	ASSERT_NO_FATAL_FAILURE(open_acceptance_named_session(w, &batch,
+		&progress));
+	ASSERT_EQ(1u, progress.completed);
+	ASSERT_EQ(1u, progress.partial_bytes);
+	ASSERT_EQ(PG_OK, pg_hogg_batch_read_staged(batch, 0, 0, payload,
+		sizeof(payload), &bytes, &w.error));
+	EXPECT_EQ("new", std::string(payload, bytes));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_read_staged(batch, 1, 0, payload,
+		sizeof(payload), &bytes, &w.error));
+	EXPECT_EQ("a", std::string(payload, bytes));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_writer(batch, &writer, &w.error));
+	ASSERT_EQ(PG_OK, pg_writer_write(writer, "bc", 2, &bytes, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_set_cached_header(batch, "a", 1,
+		&w.error));
 	ASSERT_EQ(PG_OK, pg_writer_finish(writer, &w.error));
 	ASSERT_EQ(PG_OK, pg_writer_close(&writer, &w.error));
-	ASSERT_EQ(PG_OK, pg_hogg_batch_commit(batch, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_prepare(batch, &acceptance_prepare_id,
+		&w.error));
 	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, &w.error));
+}
+
+THEN("^the named transaction is prepared$")
+{
+	World &w = world();
+	pg_hogg_transaction_info info = {};
+
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(w.context,
+		w.paths.at("archive").c_str(), &acceptance_prepare_id, &info,
+		&w.error));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_PREPARED, info.state);
+}
+
+WHEN("^I apply the named transaction from a new context$")
+{
+	World &w = world();
+	const char *archive = w.paths.at("archive").c_str();
+	pg_hogg_transaction_info info = {};
+
+	ASSERT_NO_FATAL_FAILURE(reopen_named_context(w));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(w.context, archive,
+		&acceptance_prepare_id, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_inspect(w.context, archive,
+		&acceptance_prepare_id, &info, &w.error));
+	EXPECT_EQ(PG_HOGG_TRANSACTION_ABSENT, info.state);
 	w.open("archive", PG_READ);
 	expect_status(w.status, PG_OK, w.error);
 }

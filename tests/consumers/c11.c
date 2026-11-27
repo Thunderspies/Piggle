@@ -102,6 +102,7 @@ int piggle_c11_contract(void)
 	pg_hogg_transaction_id prepared = {{1}};
 	pg_hogg_named_edit named = {PG_HOGG_ADD, "a", &stored};
 	pg_hogg_transaction_info transaction = {0};
+	size_t staged_bytes = 99;
 	uint64_t removed = 99;
 
 	if (pg_hogg_batch_prepare(NULL, &prepared, &contract_error) !=
@@ -110,11 +111,14 @@ int piggle_c11_contract(void)
 			&contract_error) != PG_INVALID ||
 		pg_hogg_transaction_discard(NULL, "invalid", &prepared,
 			&contract_error) != PG_INVALID ||
-		pg_hogg_transaction_inspect(NULL, "invalid", &prepared,
-			&transaction, &contract_error) != PG_INVALID ||
 		pg_hogg_batch_begin_named(NULL, "invalid", PG_CHECKSUM_LOGICAL,
 			&named, 1, &batch, &contract_error) != PG_INVALID ||
 		batch ||
+		pg_hogg_transaction_inspect(NULL, "invalid", &prepared,
+			&transaction, &contract_error) != PG_INVALID ||
+		pg_hogg_batch_read_staged(NULL, 0, 0, NULL, 0,
+			&staged_bytes, &contract_error) != PG_INVALID ||
+		staged_bytes ||
 		pg_hogg_trim_tail(NULL, "invalid", &removed,
 			&contract_error) != PG_INVALID ||
 		removed ||

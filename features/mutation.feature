@@ -144,13 +144,30 @@ Feature: Physical deletion and format-aware archive editing
   @EDIT-018
   Scenario: Apply a durable HOGG edit after reopening
     Given a HOGG update has been durably prepared
-    When I reopen the prepared HOGG for reading
+    When I reopen the HOGG being updated for reading
     Then its original entry is still visible
     When I apply the prepared update from a new context
     Then the replacement is visible and the prepare record is retired
 
+  @EDIT-019
+  Scenario: Resume the durable part of an interrupted HOGG replacement
+    Given a HOGG replacement has only a durable partial payload
+    When I reopen the HOGG being updated for reading
+    Then its original entry is still visible
+    When I resume the partial replacement and prepare it
+    And I apply the prepared update from a new context
+    Then the replacement is visible and the prepare record is retired
+
   @EDIT-020
-  Scenario: Commit a named HOGG batch with stored headers
-    Given a HOGG archive for a named batch
-    When I commit the named HOGG edits with stored headers
-    Then the named batch addition, removal and cached headers are visible
+  Scenario: Resume and publish a named HOGG batch with deferred headers
+    Given a named HOGG transaction has checkpointed one complete and one partial payload
+    Then the transaction reports its durable staging progress
+    When I reopen the HOGG being updated for reading
+    Then its original entry is still visible
+    When I resume the named transaction and read its staged payloads before preparing it
+    Then the named transaction is prepared
+    When I reopen the HOGG being updated for reading
+    Then its original entry is still visible
+    When I apply the named transaction from a new context
+    Then the replacement is visible and the prepare record is retired
+    And the named batch addition, removal and cached headers are visible
