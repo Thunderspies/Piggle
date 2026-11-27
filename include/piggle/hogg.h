@@ -150,11 +150,21 @@ PG_API pg_status PG_CALL pg_hogg_transaction_apply(pg_context *context,
  * unpublished tail. An absent transaction returns NOT_FOUND. Selected
  * work returns RECOVERY_REQUIRED; a different ID returns CONFLICT. Require
  * a regular, singly linked HOGG and its exclusive writer lease. Borrow
- * inputs through return.
+ * inputs through return. If prepared retirement succeeds and reclamation
+ * fails, use pg_hogg_trim_tail after recovery.
  */
 PG_API pg_status PG_CALL pg_hogg_transaction_discard(pg_context *context,
 		const char *archive, const pg_hogg_transaction_id *id,
 		pg_error *error);
+
+/* Truncate unreferenced space beyond the last live physical extent. Require
+ * an exclusive lease on a regular, singly linked HOGG. Preserve all live
+ * rows, the DataList, and zero-length anchors. BUSY for prepared work,
+ * RECOVERY_REQUIRED for selected redo. removed_bytes is required and zero
+ * until truncation succeeds. An error after truncation can report the bytes
+ * removed. Interior holes are untouched. */
+PG_API pg_status PG_CALL pg_hogg_trim_tail(pg_context *context,
+		const char *archive, uint64_t *removed_bytes, pg_error *error);
 
 typedef struct pg_hogg_transfer {
 	uint32_t kind;
