@@ -20,16 +20,30 @@ static char *pg_session_path(const char *directory, const char *leaf)
 	return path;
 }
 
-static int pg_session_remove_directory(const char *path)
+static int pg_session_remove_directory(const char *path,
+	const struct stat *expected = NULL)
 {
 	int parent = -1, native_code = 0;
 	char *leaf = NULL;
 	pg_status status =
 		pg_native_parent_open(path, 0, &parent, &leaf, &native_code);
 
-	if (status != PG_OK)
+	if (status != PG_OK) {
+		errno = native_code;
 		return -1;
-	int removed = unlinkat(parent, leaf, AT_REMOVEDIR);
+	}
+	int removed = -1;
+	struct stat named = {};
+
+	if (expected && fstatat(parent, leaf, &named, AT_SYMLINK_NOFOLLOW)) {
+		/* Preserve the error from observing the original directory. */
+	} else if (expected && (!S_ISDIR(named.st_mode) ||
+	    named.st_dev != expected->st_dev ||
+	    named.st_ino != expected->st_ino)) {
+		errno = EACCES;
+	} else {
+		removed = unlinkat(parent, leaf, AT_REMOVEDIR);
+	}
 	int code = errno;
 
 	close(parent);
@@ -835,6 +849,16 @@ pg_status pg_archive_builder_discard(
 	if (status != PG_OK)
 		return pg_native_result(status, errno, error);
 	int native_code = 0;
+#ifdef _WIN32
+	struct stat session_identity = {};
+
+	if (fstat(owned->session_fd, &session_identity))
+		return pg_native_result(PG_IO, errno, error);
+	char *session_path = strdup(owned->session_path);
+
+	if (!session_path)
+		return pg_result(PG_NOMEM, error);
+#endif
 
 	const char *leaves[] = {"checkpoint", "intent", "lock"};
 	for (const char *leaf : leaves) {
@@ -874,11 +898,13 @@ pg_status pg_archive_builder_discard(
 			native_code = errno;
 		}
 	}
+#ifndef _WIN32
 	if (pg_session_remove_directory(owned->session_path) &&
 		status == PG_OK) {
 		status = PG_IO;
 		native_code = errno;
 	}
+#endif
 	owned->discard_session = 1;
 	pg_error close_error;
 	pg_status closed = pg_archive_builder_close(builder, &close_error);
@@ -887,5 +913,14 @@ pg_status pg_archive_builder_discard(
 		status = closed;
 		native_code = close_error.native_code;
 	}
+#ifdef _WIN32
+	/* Close releases delete-pending files and validates external staging. */
+	if (pg_session_remove_directory(session_path, &session_identity) &&
+	    status == PG_OK) {
+		status = PG_IO;
+		native_code = errno;
+	}
+	free(session_path);
+#endif
 	return pg_native_result(status, native_code, error);
 }
