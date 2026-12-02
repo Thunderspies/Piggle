@@ -373,7 +373,7 @@ static inline int pg_win_openat(int parent, const char *leaf,
 static inline int pg_win_mkstemp(char *pattern)
 {
 	size_t length = strlen(pattern);
-	static unsigned long counter;
+	static volatile LONG counter;
 
 	if (length < 6 || strcmp(pattern + length - 6,
 		"XXXXXX") != 0) {
@@ -381,8 +381,8 @@ static inline int pg_win_mkstemp(char *pattern)
 		return -1;
 	}
 	for (unsigned int attempt = 0; attempt < 1000; attempt++) {
-		unsigned long token = (unsigned long)GetTickCount64() ^
-			GetCurrentProcessId() ^ ++counter;
+		unsigned long token = GetCurrentProcessId() ^
+			(unsigned long)InterlockedIncrement(&counter);
 		static const char hex[] = "0123456789abcdef";
 		int fd;
 
@@ -647,7 +647,25 @@ static inline int pg_win_remove(const char *path, int directory)
 
 	if (!wide)
 		return -1;
-	BOOL removed = directory ? RemoveDirectoryW(wide) : DeleteFileW(wide);
+	BOOL removed = FALSE;
+
+	if (!directory) {
+		HANDLE handle = CreateFileW(wide, DELETE,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+
+		if (handle != INVALID_HANDLE_VALUE) {
+			/* Use FileDispositionInfoEx even with older SDK headers. */
+			const auto disposition_ex = (FILE_INFO_BY_HANDLE_CLASS)21;
+			DWORD flags = 0x1 | 0x2; /* Delete with POSIX semantics. */
+
+			removed = SetFileInformationByHandle(handle,
+				disposition_ex, &flags, sizeof(flags));
+			CloseHandle(handle);
+		}
+	}
+	if (!removed)
+		removed = directory ? RemoveDirectoryW(wide) : DeleteFileW(wide);
 	DWORD code = GetLastError();
 
 	free(wide);
