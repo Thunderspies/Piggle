@@ -1604,3 +1604,220 @@ TEST_F(ApiHoggBatch, NamedSessionResumesPreviousPhysicalPlan)
 		NULL));
 	ASSERT_EQ(PG_OK, pg_context_close(&context, NULL));
 }
+
+TEST_F(ApiHoggBatch, RetainedViewsSurviveSwitchAndRefuseRetiredEpoch)
+{
+	const char *archive = "game.hogg";
+	pg_context *context = nullptr;
+	pg_source *source = nullptr;
+	const pg_hogg_transaction_id change = {{1}}, restore = {{2}};
+	const pg_hogg_named_edit remove = {PG_HOGG_REMOVE, "remove", nullptr};
+	pg_hogg_batch *batch = nullptr;
+	pg_hogg_batch_progress progress{};
+	ASSERT_EQ(PG_OK, pg_context_open(&context, nullptr));
+	ASSERT_NO_FATAL_FAILURE(seed_batch_archive(context, archive));
+	ASSERT_EQ(PG_OK, pg_hogg_view_save(context, archive, "one", nullptr));
+	EXPECT_EQ(PG_EXISTS, pg_hogg_view_save(context, archive, "one",
+		nullptr));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_view_session(context, archive,
+		PG_CHECKSUM_LOGICAL, &remove, 1, &change, &batch, &progress,
+		nullptr));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_prepare(batch, &change, nullptr));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, nullptr));
+	pg_hogg_scan *ordinary = nullptr;
+	EXPECT_EQ(PG_UNSUPPORTED, pg_hogg_scan_open_prepared(context, archive,
+		PG_CHECKSUM_LOGICAL, &change, &ordinary, nullptr));
+	EXPECT_EQ(PG_BUSY, pg_hogg_views_forget(context, archive, nullptr));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, archive,
+		&change, nullptr));
+	ASSERT_EQ(PG_OK, pg_hogg_view_save(context, archive, "two", nullptr));
+	auto restore_one = [&]() {
+		return pg_hogg_view_prepare(context, archive, "one", &restore,
+			nullptr);
+	};
+	ASSERT_EQ(PG_OK, restore_one());
+	pg_hogg_scan *scan = nullptr;
+	EXPECT_EQ(PG_CONFLICT, pg_hogg_scan_open_prepared(context, archive,
+		PG_CHECKSUM_LOGICAL, &change, &scan, nullptr));
+	ASSERT_EQ(PG_OK, pg_hogg_scan_open_prepared(context, archive,
+		PG_CHECKSUM_LOGICAL, &restore, &scan, nullptr));
+	EXPECT_EQ(PG_BUSY, pg_hogg_transaction_apply(context, archive,
+		&restore, nullptr));
+	pg_hogg_candidate candidate{};
+	size_t matches = 0;
+	pg_status status;
+	while ((status = pg_hogg_scan_next(scan, &candidate, nullptr)) ==
+		PG_OK) {
+		ASSERT_EQ(PG_HOGG_REDO, candidate.view);
+		if (std::string(candidate.record.name) != "remove")
+			continue;
+		uint32_t slot = candidate.slot;
+		ASSERT_EQ(PG_OK, pg_hogg_scan_record(scan, PG_HOGG_REDO,
+			slot, &candidate, nullptr));
+		char buffer[2];
+		size_t bytes = 0;
+		ASSERT_EQ(PG_OK, pg_hogg_scan_read_stored(scan, PG_HOGG_REDO,
+			slot, 0, buffer, sizeof(buffer), &bytes, nullptr));
+		EXPECT_EQ("rm", std::string(buffer, bytes));
+		++matches;
+	}
+	EXPECT_EQ(PG_END, status);
+	EXPECT_EQ(1u, matches);
+	ASSERT_EQ(PG_OK, pg_hogg_scan_close(&scan, nullptr));
+	ASSERT_EQ(PG_OK, pg_context_close(&context, nullptr));
+	ASSERT_EQ(PG_OK, pg_context_open(&context, nullptr));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_discard(context, archive,
+		&restore, nullptr));
+	ASSERT_EQ(PG_OK, restore_one());
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(context, archive,
+		&restore, nullptr));
+	ASSERT_EQ(PG_OK, pg_source_open(context, archive, nullptr, &source,
+		nullptr));
+	char bytes[2];
+	size_t count = 0;
+	ASSERT_EQ(PG_OK, pg_source_read_all(source, "remove", bytes, 2,
+		&count, nullptr));
+	EXPECT_EQ(2u, count);
+	EXPECT_EQ("rm", std::string(bytes, count));
+	ASSERT_EQ(PG_OK, pg_source_close(&source, nullptr));
+	/* External edits invalidate stored extents even on the same inode. */
+	std::ofstream(archive, std::ios::binary | std::ios::app).put('!');
+	EXPECT_EQ(PG_STALE, restore_one());
+	EXPECT_EQ(PG_STALE, pg_hogg_batch_open_view_session(context, archive,
+		PG_CHECKSUM_LOGICAL, &remove, 1, &change, &batch, &progress,
+		nullptr));
+	uint64_t reclaimed = 0;
+	ASSERT_EQ(PG_OK, pg_hogg_trim_tail(context, archive, &reclaimed,
+		nullptr));
+	EXPECT_EQ(PG_NOT_FOUND, restore_one());
+	ASSERT_EQ(PG_OK, pg_hogg_view_save(context, archive, "three", nullptr));
+	EXPECT_EQ(PG_STALE, restore_one());
+	EXPECT_EQ(PG_OK, pg_hogg_views_forget(context, archive, nullptr));
+	EXPECT_EQ(PG_OK, pg_hogg_views_forget(context, archive, nullptr));
+	EXPECT_EQ(PG_OK, pg_context_close(&context, nullptr));
+}
+
+TEST_F(ApiHoggBatch, RetainedMarkerCollisionsPreserveForeignObjects)
+{
+	const char *archive = "other.hogg";
+	const char *marker = "other.hogg.piggle-views";
+	pg_context *context = nullptr;
+	ASSERT_EQ(PG_OK, pg_context_open(&context, nullptr));
+	ASSERT_NO_FATAL_FAILURE(seed_batch_archive(context, archive));
+	auto verify_collision = [&]() {
+		pg_source *opened = nullptr;
+		pg_source_options access{PG_HOGG10, PG_WRITE,
+			PG_CHECKSUM_LOGICAL};
+		EXPECT_EQ(PG_CONFLICT, pg_hogg_view_save(context, archive,
+			"view", nullptr));
+		EXPECT_EQ(PG_OK, pg_hogg_views_forget(context, archive,
+			nullptr));
+		ASSERT_EQ(PG_OK, pg_source_open(context, archive, &access,
+			&opened, nullptr));
+		EXPECT_EQ(PG_OK, pg_source_close(&opened, nullptr));
+	};
+	std::string unrelated(128, 'X');
+	unrelated.replace(0, 8, "PGVEPO\1\0", 8);
+	std::ofstream(marker, std::ios::binary).write(unrelated.data(), 128);
+	ASSERT_NO_FATAL_FAILURE(verify_collision());
+	EXPECT_EQ(128u, std::filesystem::file_size(marker));
+	std::filesystem::remove(marker);
+	std::filesystem::create_directory(marker);
+	ASSERT_NO_FATAL_FAILURE(verify_collision());
+	EXPECT_TRUE(std::filesystem::is_directory(marker));
+#ifdef __linux__
+	std::filesystem::remove(marker);
+	std::filesystem::create_symlink(archive, marker);
+	ASSERT_NO_FATAL_FAILURE(verify_collision());
+	EXPECT_TRUE(std::filesystem::is_symlink(marker));
+	std::filesystem::remove(marker);
+	std::ofstream("marker-target") << unrelated;
+	std::filesystem::create_hard_link("marker-target", marker);
+	ASSERT_NO_FATAL_FAILURE(verify_collision());
+	EXPECT_EQ(2u, std::filesystem::hard_link_count(marker));
+#endif
+	EXPECT_EQ(PG_OK, pg_context_close(&context, nullptr));
+}
+
+#ifdef __linux__
+TEST_F(ApiHoggBatch, RetainedViewsRecoverAtPrepareApplyAndDiscardBoundaries)
+{
+	const char *archive = "a.hogg";
+	pg_context *context = nullptr;
+	pg_hogg_batch *batch = nullptr;
+	pg_hogg_batch_progress progress{};
+	const pg_hogg_named_edit remove = {PG_HOGG_REMOVE, "remove", nullptr};
+	ASSERT_EQ(PG_OK, pg_context_open(&context, nullptr));
+	ASSERT_NO_FATAL_FAILURE(seed_batch_archive(context, archive));
+	ASSERT_EQ(PG_OK, pg_hogg_view_save(context, archive, "base", nullptr));
+	auto original = std::filesystem::file_size(archive);
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_view_session(context, archive,
+		PG_CHECKSUM_LOGICAL, &remove, 1, &prepared_id, &batch,
+		&progress, nullptr));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_prepare(batch, &prepared_id, nullptr));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, nullptr));
+	ASSERT_NO_FATAL_FAILURE(interrupt_prepared_step(context, DISCARD, 27));
+	ASSERT_NO_FATAL_FAILURE(interrupt_prepared_step(context, DISCARD, 29));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_discard(context, archive,
+		&prepared_id, nullptr));
+	EXPECT_EQ(original, std::filesystem::file_size(archive));
+	auto prepare = [&]() {
+		return pg_hogg_view_prepare(context, archive, "base",
+			&prepared_id, nullptr);
+	};
+	pid_t child = fork();
+	ASSERT_GE(child, 0);
+	if (!child) {
+		pg_test_journal_fault(25);
+		prepare();
+		_exit(3);
+	}
+	int status;
+	ASSERT_EQ(child, waitpid(child, &status, 0));
+	ASSERT_TRUE(WIFEXITED(status));
+	ASSERT_EQ(0, WEXITSTATUS(status));
+	ASSERT_EQ(PG_OK, prepare());
+	EXPECT_EQ(original, std::filesystem::file_size(archive));
+	for (const auto &item : std::filesystem::directory_iterator(".")) {
+		auto name = item.path().filename().string();
+		EXPECT_NE(0u, name.find(".piggle-redo-"));
+	}
+	ASSERT_NO_FATAL_FAILURE(interrupt_prepared_step(context, APPLY, 29));
+	ASSERT_NO_FATAL_FAILURE(interrupt_prepared_step(context, APPLY, 30));
+	ASSERT_EQ(PG_OK, prepare());
+	ASSERT_NO_FATAL_FAILURE(interrupt_prepared_step(context, DISCARD, 27));
+	EXPECT_EQ(PG_OK, prepare());
+	EXPECT_EQ(PG_OK, pg_hogg_transaction_discard(context, archive,
+		&prepared_id, nullptr));
+	EXPECT_EQ(original, std::filesystem::file_size(archive));
+	EXPECT_EQ(PG_OK, pg_context_close(&context, nullptr));
+}
+#endif
+
+#ifdef __linux__
+TEST_F(ApiHoggBatch, PreparedViewRejectsExternalWriteWithRestoredMtime)
+{
+	const char *archive = "game.hogg";
+	pg_context *context = nullptr;
+	ASSERT_EQ(PG_OK, pg_context_open(&context, nullptr));
+	ASSERT_NO_FATAL_FAILURE(seed_batch_archive(context, archive));
+	ASSERT_EQ(PG_OK, pg_hogg_view_save(context, archive, "view", nullptr));
+	ASSERT_EQ(PG_OK, pg_hogg_view_prepare(context, archive, "view",
+		&prepared_id, nullptr));
+	auto accepted = std::filesystem::last_write_time(archive);
+	std::ifstream input(archive, std::ios::binary);
+	std::string bytes((std::istreambuf_iterator<char>(input)), {});
+	auto at = bytes.find("old");
+	ASSERT_NE(std::string::npos, at);
+	input.close();
+	std::fstream output(archive, std::ios::binary | std::ios::out |
+		std::ios::in);
+	output.seekp(at);
+	output.write("bad", 3);
+	output.close();
+	std::filesystem::last_write_time(archive, accepted);
+	EXPECT_EQ(PG_STALE, pg_hogg_transaction_apply(context, archive,
+		&prepared_id, nullptr));
+	EXPECT_EQ(PG_OK, pg_context_close(&context, nullptr));
+}
+#endif

@@ -57,13 +57,20 @@ pg_status pg_hogg_session_reap_prepare(const char *path, int fd,
 
 extern "C" pg_status pg_source_open_hogg_session(
 	pg_context *context, const char *path,
-	const pg_source_options *options, pg_source **out, pg_error *error);
+	const pg_source_options *options, pg_source **out, pg_error *error,
+	bool preserve_views = false);
+
+pg_status pg_hogg_view_session_guard(const char *path, int fd,
+	const struct stat *identity, const pg_hogg_session *session, int *code);
+pg_status pg_hogg_view_revoke(const char *archive,
+	const struct stat *identity, int *native_code);
 
 /* Read and validate the selected sibling redo file for this archive.
  * A missing redo file returns PG_NOT_FOUND. PG_OK transfers the image.
  */
 pg_status pg_hogg_redo_read(const char *path, int fd,
-	const struct stat *identity, pg_hogg_redo *out, int *native_code);
+	const struct stat *identity, pg_hogg_redo *out, int *native_code,
+	const pg_hogg_transaction_id *prepared = NULL);
 
 /* The caller holds the archive writer lease. Publish a final HOGG metadata
  * prefix after flushing the staged payloads and the token at token_at.

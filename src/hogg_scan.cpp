@@ -42,6 +42,7 @@ struct pg_hogg_scan {
 	pg_table_window tables[2];
 	uint32_t next_view;
 	uint32_t next_slot;
+	bool prepared;
 };
 
 static uint64_t pg_hogg_scan_size(const pg_hogg_scan *scan)
@@ -315,9 +316,9 @@ static void pg_hogg_scan_dispose(pg_hogg_scan *scan)
 	free(scan);
 }
 
-PG_API pg_status PG_CALL pg_hogg_scan_open(pg_context *context,
+static pg_status pg_hogg_scan_open_impl(pg_context *context,
 	const char *archive, uint32_t checksum_domain, pg_hogg_scan **out,
-	pg_error *error)
+	const pg_hogg_transaction_id *prepared, pg_error *error)
 {
 	if (out)
 		*out = NULL;
@@ -341,6 +342,7 @@ PG_API pg_status PG_CALL pg_hogg_scan_open(pg_context *context,
 	scan->fd = -1;
 	scan->context = context;
 	scan->domain = checksum_domain;
+	scan->prepared = prepared != NULL;
 	scan->path = pg_native_absolute(archive, &status, &native_code);
 	if (!scan->path)
 		goto fail;
@@ -361,8 +363,9 @@ PG_API pg_status PG_CALL pg_hogg_scan_open(pg_context *context,
 		pg_hogg_scan_view *redo = &scan->views[PG_HOGG_REDO];
 
 		redo->status = pg_hogg_redo_read(scan->path, scan->fd,
-			&scan->identity, &scan->redo, &native_code);
-		if (pg_hogg_scan_fatal(redo->status)) {
+			&scan->identity, &scan->redo, &native_code, prepared);
+		if (pg_hogg_scan_fatal(redo->status) ||
+			(prepared && redo->status != PG_OK)) {
 			status = redo->status;
 			goto fail;
 		}
@@ -370,19 +373,25 @@ PG_API pg_status PG_CALL pg_hogg_scan_open(pg_context *context,
 			redo->image = scan->redo.image;
 			redo->image_size = scan->redo.size;
 			status = pg_hogg_scan_load(scan, redo);
-			if (pg_hogg_scan_fatal(status))
+			if (pg_hogg_scan_fatal(status) ||
+				(prepared && status != PG_OK))
 				goto fail;
 		} else if (redo->status == PG_OK) {
 			redo->status = PG_NOT_FOUND;
 		}
 		pg_hogg_scan_view *current = &scan->views[PG_HOGG_CURRENT];
 
-		native_code = 0;
-		status = pg_hogg_scan_load(scan, current);
-		if (pg_hogg_scan_fatal(status) ||
-			(current->status == PG_UNSUPPORTED &&
-				redo->status == PG_NOT_FOUND))
-			goto fail;
+		if (prepared) {
+			current->status = PG_NOT_FOUND;
+			scan->next_view = PG_HOGG_REDO;
+		} else {
+			native_code = 0;
+			status = pg_hogg_scan_load(scan, current);
+			if (pg_hogg_scan_fatal(status) ||
+				(current->status == PG_UNSUPPORTED &&
+					redo->status == PG_NOT_FOUND))
+				goto fail;
+		}
 	}
 	status = pg_hogg_scan_recheck(scan, &native_code);
 	if (status != PG_OK)
@@ -405,6 +414,27 @@ fail:
 		close(scan->fd);
 	pg_hogg_scan_dispose(scan);
 	return pg_native_result(status, native_code, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_scan_open(pg_context *context,
+	const char *archive, uint32_t checksum_domain, pg_hogg_scan **out,
+	pg_error *error)
+{
+	return pg_hogg_scan_open_impl(context, archive, checksum_domain, out,
+		NULL, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_scan_open_prepared(pg_context *context,
+	const char *archive, uint32_t checksum_domain,
+	const pg_hogg_transaction_id *id, pg_hogg_scan **out, pg_error *error)
+{
+	if (!id) {
+		if (out)
+			*out = NULL;
+		return pg_result(PG_INVALID, error);
+	}
+	return pg_hogg_scan_open_impl(context, archive, checksum_domain, out,
+		id, error);
 }
 
 static pg_status pg_hogg_scan_name(pg_context *context,
@@ -519,7 +549,9 @@ PG_API pg_status PG_CALL pg_hogg_scan_next(pg_hogg_scan *scan,
 	if (!scan || !out)
 		return pg_result(PG_INVALID, error);
 	int native_code = 0;
-	pg_status status = pg_hogg_scan_recheck(scan, &native_code);
+	pg_status status = PG_OK;
+	if (!scan->prepared || scan->next_slot % 1024 == 0)
+		status = pg_hogg_scan_recheck(scan, &native_code);
 
 	if (status != PG_OK)
 		return pg_native_result(status, native_code, error);
@@ -540,6 +572,11 @@ PG_API pg_status PG_CALL pg_hogg_scan_next(pg_hogg_scan *scan,
 			}
 		}
 		scan->next_slot = 0;
+	}
+	if (scan->prepared) {
+		status = pg_hogg_scan_recheck(scan, &native_code);
+		if (status != PG_OK)
+			return pg_native_result(status, native_code, error);
 	}
 	return pg_result(PG_END, error);
 }

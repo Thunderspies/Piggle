@@ -4232,7 +4232,8 @@ extern "C" {
 /* Publish source only after complete setup; unwind on failure. */
 static pg_status pg_source_open_impl(pg_context *context,
 	const char *native_path, const pg_source_options *options,
-	pg_source **out, pg_error *error, bool allow_session)
+	pg_source **out, pg_error *error, bool allow_session,
+	bool preserve_views = false)
 {
 	pg_context_lock(context);
 	auto coordinated = [&]() -> pg_status {
@@ -4382,6 +4383,10 @@ static pg_status pg_source_open_impl(pg_context *context,
 					status = pg_hogg_mutation_guard(
 						native_path, &native_code,
 						allow_session);
+				if (status == PG_OK && !preserve_views)
+					status = pg_hogg_view_revoke(
+						native_path, &opened,
+						&native_code);
 				if (status != PG_OK)
 					goto cleanup;
 			}
@@ -4461,9 +4466,11 @@ PG_API pg_status PG_CALL pg_source_open(pg_context *context,
 }
 
 pg_status pg_source_open_hogg_session(pg_context *context, const char *path,
-	const pg_source_options *options, pg_source **out, pg_error *error)
+	const pg_source_options *options, pg_source **out, pg_error *error,
+	bool preserve_views)
 {
-	return pg_source_open_impl(context, path, options, out, error, true);
+	return pg_source_open_impl(context, path, options, out, error, true,
+		preserve_views);
 }
 
 /* Validate handle and output slot. */

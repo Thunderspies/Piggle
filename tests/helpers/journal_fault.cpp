@@ -57,6 +57,8 @@ extern "C" ssize_t pwrite64(
 	int fd, const void *bytes, size_t size, off64_t offset)
 {
 	const unsigned char *data = static_cast<const unsigned char *>(bytes);
+	if (fault_mode == 29 && offset == 56 && size == 40)
+		_exit(0);
 	if (fault_mode == 12) {
 		fault_mode = 0;
 		errno = ENOSPC;
@@ -152,6 +154,8 @@ extern "C" int unlinkat(int fd, const char *path, int flags)
 	}
 	int result = (int)syscall(SYS_unlinkat, fd, path, flags);
 
+	if (fault_mode == 30 && result == 0 && redo_marker(path))
+		_exit(0);
 	if (fault_mode == 5 && result == 0)
 		unlinked = 1;
 	if (fault_mode == 27 && result == 0 && prepared_marker(path))
