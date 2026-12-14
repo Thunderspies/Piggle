@@ -1353,3 +1353,46 @@ THEN("^the named batch addition, removal and cached headers are visible$")
 	EXPECT_EQ(w.names, std::vector<std::string>({"a", "b"}));
 }
 } // namespace
+
+GIVEN("^I have removed an archived entry while retaining its prior view$")
+{
+	World &w = world();
+	w.archive("archive", {{"a", "old"}}, PG_HOGG10);
+	ASSERT_EQ(PG_OK, pg_source_close(&w.sources.at("archive"), &w.error));
+	const char *path = w.paths.at("archive").c_str();
+	ASSERT_EQ(PG_OK, pg_hogg_view_save(w.context, path, "saved.view",
+		&w.error));
+	pg_hogg_named_edit remove = {PG_HOGG_REMOVE, "a", nullptr};
+	pg_hogg_batch *batch = nullptr;
+	pg_hogg_batch_progress progress{};
+	const pg_hogg_transaction_id id = {{7}};
+	ASSERT_EQ(PG_OK, pg_hogg_batch_open_view_session(w.context, path,
+		PG_CHECKSUM_LOGICAL, &remove, 1, &id, &batch, &progress,
+		&w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_prepare(batch, &id, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_batch_close(&batch, &w.error));
+	ASSERT_EQ(PG_OK, pg_hogg_transaction_apply(w.context, path, &id,
+		&w.error));
+}
+
+WHEN("^I prepare the prior HOGG view$")
+{
+	World &w = world();
+	ASSERT_EQ(PG_OK, pg_hogg_view_prepare(w.context,
+		w.paths.at("archive").c_str(), "saved.view",
+		&acceptance_prepare_id, &w.error));
+}
+
+THEN("^I can read the removed entry through the unpublished HOGG view$")
+{
+	World &w = world();
+	pg_hogg_scan *scan = nullptr;
+	ASSERT_EQ(PG_OK, pg_hogg_scan_open_prepared(w.context,
+		w.paths.at("archive").c_str(), PG_CHECKSUM_LOGICAL,
+		&acceptance_prepare_id, &scan, &w.error));
+	pg_hogg_candidate found{};
+	ASSERT_EQ(PG_OK, pg_hogg_scan_next(scan, &found, &w.error));
+	EXPECT_EQ(PG_HOGG_REDO, found.view);
+	EXPECT_STREQ("a", found.record.name);
+	EXPECT_EQ(PG_OK, pg_hogg_scan_close(&scan, &w.error));
+}

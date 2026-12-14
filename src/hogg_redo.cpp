@@ -43,9 +43,19 @@ struct pg_redo_record {
 	uint64_t seal_at;
 	uint8_t seal[PG_REDO_SEAL_SIZE];
 	bool prepared;
+	bool view_only;
 	pg_hogg_transaction_id id;
 	uint64_t original_eof;
 };
+
+static pg_status pg_view_accept(const pg_redo_location *location,
+	int fd, int *code);
+
+static pg_status pg_view_present(const pg_redo_location *location,
+	const struct stat *archive, int *code);
+static pg_status pg_view_token(const pg_redo_location *location,
+	int archive_fd, const struct stat *archive, uint8_t *token, bool write,
+	int *code, bool verify_stamp = false);
 
 static pg_status pg_redo_io(int *native_code)
 {
@@ -447,7 +457,8 @@ static void pg_redo_seal(const uint8_t digest[16], uint8_t seal[16])
 
 static pg_status pg_redo_load(const pg_redo_location *location, int fd,
 	const struct stat *identity, int flags, pg_redo_record *record,
-	pg_hogg_redo *out, int *native_code, bool unselected = false)
+	pg_hogg_redo *out, int *native_code, bool unselected = false,
+	const pg_hogg_transaction_id *view_id = NULL)
 {
 	flags |= O_NOFOLLOW | O_CLOEXEC;
 #ifdef O_NONBLOCK
@@ -482,9 +493,10 @@ static pg_status pg_redo_load(const pg_redo_location *location, int fd,
 		return PG_CORRUPT;
 	uint32_t version = pg_read_u32(header + 8);
 
-	if (version != 1 && version != 2)
+	if (version != 1 && version != 2 && version != 3)
 		return PG_UNSUPPORTED;
-	record->prepared = version == 2;
+	record->prepared = version >= 2;
+	record->view_only = version == 3;
 	if (unselected && !record->prepared)
 		return PG_CORRUPT;
 	if (record->prepared && (flags & O_RDWR) && target.st_nlink != 1)
@@ -511,6 +523,12 @@ static pg_status pg_redo_load(const pg_redo_location *location, int fd,
 	if (pg_read_u64(header + 16) != (uint64_t)target.st_dev ||
 		pg_read_u64(header + 24) != (uint64_t)target.st_ino)
 		return PG_STALE;
+	if (view_id) {
+		if (memcmp(record->id.bytes, view_id->bytes, sizeof(*view_id)))
+			return PG_CONFLICT;
+		if (!record->view_only)
+			return PG_UNSUPPORTED;
+	}
 	uint64_t token_at = pg_read_u64(header + 32);
 	uint64_t image_size = pg_read_u64(header + 40);
 	uint64_t available = physical - header_size;
@@ -573,11 +591,19 @@ static pg_status pg_redo_load(const pg_redo_location *location, int fd,
 		uint64_t target_size = (uint64_t)target.st_size;
 		uint8_t token[PG_HOGG_REDO_TOKEN_SIZE];
 
-		if (target_size < sizeof(token) ||
-			token_at != target_size - sizeof(token))
-			return PG_STALE;
-		checked = pg_redo_read_bytes(fd, target_size, token_at, token,
-			sizeof(token), native_code);
+		if (record->view_only) {
+			if (token_at != target_size ||
+				record->original_eof != token_at)
+				return PG_STALE;
+			checked = pg_view_token(location, fd, &target, token,
+				false, native_code, unselected);
+		} else {
+			if (target_size < sizeof(token) ||
+				token_at != target_size - sizeof(token))
+				return PG_STALE;
+			checked = pg_redo_read_bytes(fd, target_size, token_at,
+				token, sizeof(token), native_code);
+		}
 		if (checked != PG_OK)
 			return checked;
 		if (memcmp(token, header + 48, sizeof(token)))
@@ -636,6 +662,11 @@ static pg_status pg_redo_apply(const pg_redo_location *location,
 				status;
 			return PG_RECOVERY_REQUIRED;
 		}
+		/* A durable seal promises both the active metadata and the
+		 * observation authorizing access to dormant views. */
+		*cause = pg_view_accept(location, fd, native_code);
+		if (*cause != PG_OK)
+			return PG_RECOVERY_REQUIRED;
 		status = pg_redo_write(record->fd, record->seal_at,
 			record->seal, sizeof(record->seal), native_code);
 		if (status != PG_OK) {
@@ -671,22 +702,34 @@ static pg_status pg_redo_apply(const pg_redo_location *location,
 }
 
 pg_status pg_hogg_redo_read(const char *path, int fd,
-	const struct stat *identity, pg_hogg_redo *out, int *native_code)
+	const struct stat *identity, pg_hogg_redo *out, int *native_code,
+	const pg_hogg_transaction_id *prepared)
 {
 	*out = {};
 	*native_code = 0;
 	pg_status status = pg_hogg_redo_probe(path, native_code);
 
-	if (status != PG_OK)
+	if (prepared) {
+		if (identity->st_nlink != 1)
+			return PG_CONFLICT;
+		if (!pg_transaction_id_valid(prepared))
+			return PG_INVALID;
+		if (status == PG_OK)
+			return PG_RECOVERY_REQUIRED;
+		if (status != PG_NOT_FOUND)
+			return status;
+	} else if (status != PG_OK) {
 		return status;
+	}
 	pg_redo_location location = {-1, NULL, NULL};
 	pg_redo_record record = {};
 	record.fd = -1;
 
-	status = pg_redo_open_location(path, &location, native_code);
+	status = pg_redo_open_location(path, &location, native_code,
+		prepared != NULL);
 	if (status == PG_OK)
 		status = pg_redo_load(&location, fd, identity, O_RDONLY,
-			&record, out, native_code);
+			&record, out, native_code, prepared != NULL, prepared);
 	status = pg_redo_close(&location, record.fd, status, native_code);
 	if (status != PG_OK) {
 		free(out->image);
@@ -814,7 +857,8 @@ static pg_status pg_redo_check_available(const pg_redo_location *location,
 static pg_status pg_redo_save(const char *path, int fd,
 	const struct stat *identity, const uint8_t *image, size_t image_size,
 	uint64_t token_at, uint64_t original_eof,
-	const pg_hogg_transaction_id *id, pg_error *error)
+	const pg_hogg_transaction_id *id, pg_error *error,
+	bool view_only = false)
 {
 	pg_redo_location location = {-1, NULL, NULL};
 	pg_redo_record record = {};
@@ -854,7 +898,7 @@ static pg_status pg_redo_save(const char *path, int fd,
 			PG_REDO_DIGEST_AT;
 
 		memcpy(header, pg_redo_magic, sizeof(pg_redo_magic));
-		pg_wire_u32(header + 8, id ? 2 : 1);
+		pg_wire_u32(header + 8, view_only ? 3 : id ? 2 : 1);
 		pg_wire_u64(header + 16, (uint64_t)target.st_dev);
 		pg_wire_u64(header + 24, (uint64_t)target.st_ino);
 		pg_wire_u64(header + 32, token_at);
@@ -870,6 +914,12 @@ static pg_status pg_redo_save(const char *path, int fd,
 			temp[at] = hex[byte >> 4];
 			temp[at + 1] = hex[byte & 15];
 		}
+		if (view_only) {
+			status = pg_view_token(&location, fd, &target,
+				header + 48, true, &native_code);
+			if (status != PG_OK)
+				return status;
+		}
 		int flags = O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
 
 		record.fd = openat(location.parent, temp, flags, 0600);
@@ -884,13 +934,13 @@ static pg_status pg_redo_save(const char *path, int fd,
 			status = pg_redo_original_hash(fd, original_eof,
 				header + PG_PREPARE_ORIGINAL_HASH_AT,
 				&native_code);
-			if (status == PG_OK)
+			if (status == PG_OK && !view_only)
 				status = pg_redo_write(fd, token_at,
 					header + 48,
 					PG_HOGG_REDO_TOKEN_SIZE, &native_code);
 			if (status != PG_OK)
 				return status;
-			if (fsync(fd))
+			if (!view_only && fsync(fd))
 				return pg_redo_io(&native_code);
 			status = pg_redo_target(&location, fd, identity,
 				&target, &native_code);
@@ -925,8 +975,8 @@ static pg_status pg_redo_save(const char *path, int fd,
 			return status;
 		if (ready.st_nlink != 1)
 			return PG_CONFLICT;
-		if ((uint64_t)ready.st_size !=
-			token_at + PG_HOGG_REDO_TOKEN_SIZE ||
+		auto tail = view_only ? 0 : PG_HOGG_REDO_TOKEN_SIZE;
+		if ((uint64_t)ready.st_size != token_at + tail ||
 			(id && !pg_native_stat_same(&target, &ready)))
 			return PG_STALE;
 		status = pg_redo_select_record(&location, temp, &record,
@@ -1128,15 +1178,61 @@ static pg_status pg_prepared_lock(pg_context *context, const char *path,
 	return locked.st_nlink == 1 ? PG_OK : PG_CONFLICT;
 }
 
-static pg_status pg_prepared_discard_locked(
+/* HOGG stored sizes fit in 32 bits. This reserved checkpoint marks a
+ * selected discard so a restart can finish restoring length and stamp. */
+static const uint64_t pg_rollback_partial = UINT64_MAX;
+
+static pg_status pg_finish_rollback(const char *path,
+	const pg_redo_location *location, int fd, const struct stat *identity,
+	const pg_hogg_session *session, int *code)
+{
+	pg_status status = PG_OK;
+	if ((uint64_t)identity->st_size != session->original_length)
+		status = pg_native_truncate(fd, session->original_length, code);
+	if (status == PG_OK && fsync(fd))
+		status = pg_redo_io(code);
+	if (status == PG_OK)
+		status = pg_view_accept(location, fd, code);
+	if (status == PG_OK)
+		status = pg_hogg_session_remove(path, fd, identity,
+			&session->id, code);
+	return status;
+}
+
+static pg_status pg_prepared_discard_locked(const char *path,
 	const pg_redo_location *location, const pg_redo_record *record,
 	int fd, const struct stat *identity, int *native_code, pg_status *cause)
 {
+	pg_hogg_session rollback = {};
+	if (!record->view_only) {
+		pg_status status = pg_view_present(location, identity,
+			native_code);
+
+		if (status == PG_OK) {
+			rollback.id = record->id;
+			rollback.original_length = record->original_eof;
+			rollback.length = record->original_eof;
+			rollback.partial = pg_rollback_partial;
+			status = pg_hogg_session_create(path, fd, identity,
+				&rollback, native_code);
+		} else if (status == PG_NOT_FOUND) {
+			status = PG_OK;
+		}
+		if (status != PG_OK)
+			return status;
+	}
 	if (unlinkat(location->parent, location->marker, 0))
 		return pg_redo_io(native_code);
 	if (fsync(location->parent)) {
 		*cause = pg_redo_io(native_code);
 		return PG_INDETERMINATE;
+	}
+	if (record->view_only)
+		return PG_OK;
+	if (rollback.sequence) {
+		*cause = pg_finish_rollback(path, location, fd, identity,
+			&rollback, native_code);
+		return *cause == PG_OK ? PG_OK : PG_COMMITTED;
 	}
 	struct stat current;
 
@@ -1212,7 +1308,7 @@ static pg_status pg_prepared_finish_locked(const char *path,
 			status = PG_OK;
 	}
 	if (status == PG_OK && action == PG_DISCARD)
-		status = pg_prepared_discard_locked(&prepared, record, fd,
+		status = pg_prepared_discard_locked(path, &prepared, record, fd,
 			identity, native_code, cause);
 	else if (status == PG_OK && action == PG_APPLY) {
 		status = pg_redo_select_record(location, name, record,
@@ -1732,6 +1828,67 @@ pg_status pg_hogg_session_remove(const char *path, int fd,
 	return pg_redo_close(&location, marker, status, native_code);
 }
 
+static pg_status pg_reap_prepare(const pg_redo_location *location,
+	const struct stat *identity, uint64_t token_at, const uint8_t *token,
+	const pg_hogg_transaction_id *id, unsigned version, int *native_code)
+{
+	char temp[sizeof(".piggle-redo-") + 32] = ".piggle-redo-";
+
+	for (size_t i = 0; i < 16; i++) {
+		static const char hex[] = "0123456789abcdef";
+		size_t at = sizeof(".piggle-redo-") - 1 + 2 * i;
+
+		temp[at] = hex[token[i] >> 4];
+		temp[at + 1] = hex[token[i] & 15];
+	}
+	pg_redo_record record = {};
+	struct stat marker = {};
+
+	record.fd = -1;
+	pg_status status = PG_OK;
+	if (status == PG_OK) {
+		int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
+
+#ifdef O_NONBLOCK
+		flags |= O_NONBLOCK;
+#endif
+		record.fd = openat(location->parent, temp, flags);
+		if (record.fd < 0 && errno != ENOENT && errno != ELOOP)
+			status = pg_redo_io(native_code);
+	}
+	if (status == PG_OK && record.fd >= 0 && fstat(record.fd, &marker))
+		status = pg_redo_io(native_code);
+	if (status == PG_OK && record.fd >= 0 && S_ISREG(marker.st_mode) &&
+		marker.st_nlink == 1 &&
+		marker.st_size >= PG_PREPARE_HEADER_SIZE) {
+		uint8_t header[PG_PREPARE_HEADER_SIZE];
+		uint64_t device = (uint64_t)identity->st_dev;
+		uint64_t inode = (uint64_t)identity->st_ino;
+
+		status = pg_redo_read_bytes(record.fd, (uint64_t)marker.st_size,
+			0, header, sizeof(header), native_code);
+		if (status == PG_OK &&
+			!memcmp(header, pg_redo_magic, sizeof(pg_redo_magic)) &&
+			pg_read_u32(header + 8) == version &&
+			pg_read_u64(header + 16) == device &&
+			pg_read_u64(header + 24) == inode &&
+			pg_read_u64(header + 32) == token_at &&
+			!memcmp(header + 48, token, PG_HOGG_REDO_TOKEN_SIZE) &&
+			(!id || !memcmp(header + PG_PREPARE_ID_AT, id->bytes,
+				sizeof(id->bytes)))) {
+			status = pg_redo_check_named_record(location, temp,
+				&record, native_code);
+			if (status == PG_OK &&
+				(unlinkat(location->parent, temp, 0) ||
+				 fsync(location->parent)))
+				status = pg_redo_io(native_code);
+		}
+	}
+	if (record.fd >= 0 && close(record.fd) && status == PG_OK)
+		status = pg_redo_io(native_code);
+	return status;
+}
+
 /* An interrupted prepare can leave a synced but unselected redo file.
  * Its path nonce comes from the archive's unpublished tail, which will
  * be reclaimed. Retire only its native-bound, same-ID candidate first.
@@ -1750,66 +1907,29 @@ pg_status pg_hogg_session_reap_prepare(const char *path, int fd,
 
 	if (status != PG_OK)
 		return status;
-	char temp[sizeof(".piggle-redo-") + 32] = ".piggle-redo-";
-
-	for (size_t i = 0; i < 16; i++) {
-		static const char hex[] = "0123456789abcdef";
-		size_t at = sizeof(".piggle-redo-") - 1 + 2 * i;
-
-		temp[at] = hex[token[i] >> 4];
-		temp[at + 1] = hex[token[i] & 15];
-	}
 	pg_redo_location location = {-1, NULL, NULL};
-	pg_redo_record record = {};
-	struct stat marker = {};
-
-	record.fd = -1;
 	status = pg_redo_open_location(path, &location, native_code);
-	if (status == PG_OK) {
-		int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
-
-#ifdef O_NONBLOCK
-		flags |= O_NONBLOCK;
-#endif
-		record.fd = openat(location.parent, temp, flags);
-		if (record.fd < 0 && errno != ENOENT && errno != ELOOP)
-			status = pg_redo_io(native_code);
-	}
-	if (status == PG_OK && record.fd >= 0 && fstat(record.fd, &marker))
-		status = pg_redo_io(native_code);
-	if (status == PG_OK && record.fd >= 0 && S_ISREG(marker.st_mode) &&
-		marker.st_nlink == 1 &&
-		marker.st_size >= PG_PREPARE_HEADER_SIZE) {
-		uint8_t header[PG_PREPARE_HEADER_SIZE];
-		uint64_t device = (uint64_t)identity->st_dev;
-		uint64_t inode = (uint64_t)identity->st_ino;
-
-		status = pg_redo_read_bytes(record.fd, (uint64_t)marker.st_size,
-			0, header, sizeof(header), native_code);
-		if (status == PG_OK &&
-			!memcmp(header, pg_redo_magic, sizeof(pg_redo_magic)) &&
-			pg_read_u32(header + 8) == 2 &&
-			pg_read_u64(header + 16) == device &&
-			pg_read_u64(header + 24) == inode &&
-			pg_read_u64(header + 32) == length - sizeof(token) &&
-			!memcmp(header + 48, token, sizeof(token)) &&
-			!memcmp(header + PG_PREPARE_ID_AT, session->id.bytes,
-				sizeof(session->id.bytes))) {
-			status = pg_redo_check_named_record(&location, temp,
-				&record, native_code);
-			if (status == PG_OK &&
-				(unlinkat(location.parent, temp, 0) ||
-				 fsync(location.parent)))
-				status = pg_redo_io(native_code);
-		}
-	}
-	return pg_redo_close(&location, record.fd, status, native_code);
+	if (status == PG_OK)
+		status = pg_reap_prepare(&location, identity,
+			length - sizeof(token), token, &session->id, 2,
+			native_code);
+	return pg_redo_close(&location, -1, status, native_code);
 }
 
-static pg_status pg_session_discard_locked(const char *path, int fd,
-	const struct stat *identity, pg_hogg_session *session, int *native_code)
+static pg_status pg_session_discard_locked(const char *path,
+	const pg_redo_location *location, int fd, const struct stat *identity,
+	pg_hogg_session *session, int *native_code)
 {
-	pg_status status = PG_OK;
+	if (session->partial == pg_rollback_partial)
+		return pg_finish_rollback(path, location, fd, identity,
+			session, native_code);
+	pg_status status = pg_view_present(location, identity, native_code);
+	bool retain = status == PG_OK;
+
+	if (status == PG_NOT_FOUND)
+		status = PG_OK;
+	if (status != PG_OK)
+		return status;
 
 	if ((uint64_t)identity->st_size > session->length)
 		status = pg_hogg_session_reap_prepare(path, fd, identity,
@@ -1817,11 +1937,14 @@ static pg_status pg_session_discard_locked(const char *path, int fd,
 	if (status == PG_OK) {
 		session->length = session->original_length;
 		session->completed = 0;
-		session->partial = 0;
+		session->partial = retain ? pg_rollback_partial : 0;
 		session->metadata_length = 0;
 		status = pg_hogg_session_checkpoint(path, fd, identity, session,
 			NULL, native_code);
 	}
+	if (status == PG_OK && retain)
+		return pg_finish_rollback(path, location, fd, identity,
+			session, native_code);
 	if (status == PG_OK)
 		status = pg_native_truncate(fd, session->original_length,
 			native_code);
@@ -1848,12 +1971,20 @@ static pg_status pg_session_finish_locked(const char *path,
 		return status;
 	if (action == PG_APPLY)
 		return PG_BUSY;
-	if (action == PG_DISCARD)
-		return pg_session_discard_locked(path, fd, identity, &session,
-			native_code);
+	if (action == PG_DISCARD) {
+		if (session.partial != pg_rollback_partial)
+			status = pg_hogg_view_session_guard(path, fd, identity,
+				&session, native_code);
+		if (status != PG_OK)
+			return status;
+		return pg_session_discard_locked(path, location, fd, identity,
+			&session, native_code);
+	}
 	if (session.completed > SIZE_MAX)
 		return PG_LIMIT;
 	info->state = PG_HOGG_TRANSACTION_STAGING;
+	if (session.partial == pg_rollback_partial)
+		return PG_OK;
 	info->progress.completed = (size_t)session.completed;
 	info->progress.partial_bytes = session.partial;
 	return pg_session_observe(location, fd, identity, &session,
@@ -1887,4 +2018,524 @@ PG_API pg_status PG_CALL pg_hogg_transaction_apply(pg_context *context,
 	const char *path, const pg_hogg_transaction_id *id, pg_error *error)
 {
 	return pg_transaction_finish(context, path, id, PG_APPLY, NULL, error);
+}
+
+/* A view owns a published metadata prefix. Its DataList and stored payloads
+ * remain in the HOGG. Cooperating view batches append after all these ranges.
+ * Ordinary writers durably revoke the shared epoch before any reuse. */
+static const char pg_view_tag[8] = {'P', 'G', 'V', 'I', 'E', 'W', 1, 0};
+static const char pg_epoch_tag[8] = {'P', 'G', 'V', 'E', 'P', 'O', 1, 0};
+enum {
+	PG_VIEW_EPOCH = 56, PG_VIEW_STAMP = 40,
+	PG_VIEW_HEADER = 8 + PG_VIEW_EPOCH + 16
+};
+
+static pg_status pg_view_parent(const char *path, int *parent, char **leaf,
+	int *code)
+{
+	pg_status status = PG_OK;
+	char *absolute = pg_native_absolute(path, &status, code);
+
+	if (absolute)
+		status = pg_native_parent_open(absolute, 0, parent, leaf, code);
+	free(absolute);
+	return status;
+}
+
+/* Publish a new file only after its complete contents are durable. */
+static pg_status pg_view_create(int parent, const char *leaf,
+	const void *header, size_t header_size, const void *body,
+	size_t body_size, int *code)
+{
+	uint8_t random[PG_HOGG_REDO_TOKEN_SIZE];
+	pg_status status = pg_redo_random(random, code);
+
+	if (status != PG_OK)
+		return status;
+	char temp[sizeof(".piggle-view-") + 32] = ".piggle-view-";
+	const char digits[] = "0123456789abcdef";
+
+	for (size_t i = 0; i < 16; ++i) {
+		size_t at = sizeof(".piggle-view-") - 1 + 2 * i;
+
+		temp[at] = digits[random[i] >> 4];
+		temp[at + 1] = digits[random[i] & 15];
+	}
+	int fd = openat(parent, temp,
+		O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+
+	if (fd < 0)
+		return pg_redo_io(code);
+	status = pg_redo_write(fd, 0, header, header_size, code);
+	if (status == PG_OK)
+		status = pg_redo_write(fd, header_size, body, body_size, code);
+	if (status == PG_OK && fsync(fd))
+		status = pg_redo_io(code);
+	if (close(fd) && status == PG_OK)
+		status = pg_redo_io(code);
+	if (status == PG_OK && pg_redo_select(parent, temp, leaf))
+		status = errno == EEXIST ? PG_EXISTS : pg_redo_io(code);
+	if (unlinkat(parent, temp, 0) && errno != ENOENT && status == PG_OK)
+		status = pg_redo_io(code);
+	if (status == PG_OK && fsync(parent))
+		status = pg_redo_io(code);
+	return status;
+}
+
+static pg_status pg_view_file(int parent, const char *leaf, int *fd,
+	struct stat *file, int *code, int access = O_RDONLY)
+{
+	int flags = access | O_NOFOLLOW | O_CLOEXEC;
+#ifdef O_NONBLOCK
+	flags |= O_NONBLOCK;
+#endif
+	*fd = openat(parent, leaf, flags);
+	if (*fd < 0)
+		return errno == ENOENT ? PG_NOT_FOUND : pg_redo_io(code);
+	if (fstat(*fd, file))
+		return pg_redo_io(code);
+	return S_ISREG(file->st_mode) && file->st_nlink == 1 &&
+		file->st_size >= 0 ? PG_OK : PG_CONFLICT;
+}
+
+static char *pg_view_epoch_name(const char *path)
+{
+	const char suffix[] = ".piggle-views";
+	size_t length = strlen(path);
+
+	if (length > SIZE_MAX - sizeof(suffix))
+		return NULL;
+	char *name = (char *)malloc(length + sizeof(suffix));
+
+	if (name) {
+		memcpy(name, path, length);
+		memcpy(name + length, suffix, sizeof(suffix));
+	}
+	return name;
+}
+
+static pg_status pg_view_open_epoch(int parent, const char *name,
+	const struct stat *archive, int access, int *fd, uint8_t *epoch,
+	struct stat *file, int *code)
+{
+	struct stat named;
+	if (fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW))
+		return errno == ENOENT ? PG_NOT_FOUND : pg_redo_io(code);
+	if (!S_ISREG(named.st_mode) || named.st_nlink != 1 ||
+		named.st_size < PG_VIEW_EPOCH + PG_VIEW_STAMP ||
+		named.st_size > PG_VIEW_EPOCH + PG_VIEW_STAMP +
+			PG_HOGG_REDO_TOKEN_SIZE)
+		return PG_CONFLICT;
+	pg_status status = pg_view_file(parent, name, fd, file, code);
+	if (status == PG_IO && (*code == EACCES || *code == EPERM))
+		return PG_CONFLICT;
+	if (status != PG_OK)
+		return status;
+	if (!pg_native_stat_same(&named, file))
+		return PG_CONFLICT;
+	status = pg_redo_read_bytes(*fd, file->st_size, 0, epoch,
+		PG_VIEW_EPOCH, code);
+	if (status != PG_OK)
+		return status;
+	if (memcmp(epoch, pg_epoch_tag, 8) ||
+		pg_read_u64(epoch + 8) != (uint64_t)archive->st_dev ||
+		pg_read_u64(epoch + 16) != (uint64_t)archive->st_ino)
+		return PG_CONFLICT;
+	if (access != O_RDONLY) {
+		int first = *fd;
+		*fd = -1;
+		if (close(first))
+			return pg_redo_io(code);
+		status = pg_view_file(parent, name, fd, file, code, access);
+		if (status == PG_OK && !pg_native_stat_same(&named, file))
+			status = PG_CONFLICT;
+	}
+	return status;
+}
+
+static pg_status pg_view_present(const pg_redo_location *location,
+	const struct stat *archive, int *code)
+{
+	char *name = pg_view_epoch_name(location->archive);
+
+	if (!name)
+		return PG_NOMEM;
+	struct stat file = {};
+	uint8_t epoch[PG_VIEW_EPOCH];
+	int fd = -1;
+	pg_status status = pg_view_open_epoch(location->parent, name, archive,
+		O_RDONLY, &fd, epoch, &file, code);
+	free(name);
+	if (fd >= 0 && close(fd) && status == PG_OK)
+		status = pg_redo_io(code);
+	return status == PG_CONFLICT ? PG_NOT_FOUND : status;
+}
+
+static bool pg_view_stamp(int fd, const struct stat *archive, uint8_t *out)
+{
+	uint64_t stamp[4];
+
+	if (!pg_session_stamp(fd, archive, stamp))
+		return false;
+	pg_wire_u64(out, (uint64_t)archive->st_size);
+	for (size_t i = 0; i < 4; ++i)
+		pg_wire_u64(out + 8 + 8 * i, stamp[i]);
+	return true;
+}
+
+static pg_status pg_view_compare_stamp(int fd, const struct stat *file,
+	const uint8_t *stamp, int *code)
+{
+	uint8_t previous[PG_VIEW_STAMP];
+	pg_status status = pg_redo_read_bytes(fd, file->st_size, PG_VIEW_EPOCH,
+		previous, sizeof(previous), code);
+	if (status == PG_OK && memcmp(stamp, previous, sizeof(previous)))
+		return PG_STALE;
+	return status;
+}
+
+/* The nonce binds an unsealed view transaction to its sidecar. Persist
+ * it before publishing the prepare name. A partial unpublished nonce
+ * never invalidates the accepted stamp or changes game-visible bytes. */
+static pg_status pg_view_token(const pg_redo_location *location,
+	int archive_fd, const struct stat *archive, uint8_t *token, bool write,
+	int *code, bool verify_stamp)
+{
+	char *name = pg_view_epoch_name(location->archive);
+
+	if (!name)
+		return PG_NOMEM;
+	int fd = -1;
+	struct stat file = {};
+	const size_t offset = PG_VIEW_EPOCH + PG_VIEW_STAMP;
+	uint8_t epoch[PG_VIEW_EPOCH];
+	pg_status status = pg_view_open_epoch(location->parent, name, archive,
+		write ? O_RDWR : O_RDONLY, &fd, epoch, &file, code);
+	free(name);
+	if (status == PG_OK && verify_stamp) {
+		uint8_t stamp[PG_VIEW_STAMP];
+		status = pg_view_stamp(archive_fd, archive, stamp) ?
+			pg_view_compare_stamp(fd, &file, stamp, code) :
+			PG_UNSUPPORTED;
+	}
+	if (status == PG_OK && write &&
+		file.st_size == offset + PG_HOGG_REDO_TOKEN_SIZE) {
+		uint8_t previous[PG_HOGG_REDO_TOKEN_SIZE];
+		status = pg_redo_read_bytes(fd, file.st_size, offset, previous,
+			sizeof(previous), code);
+		if (status == PG_OK)
+			status = pg_reap_prepare(location, archive,
+				(uint64_t)archive->st_size, previous,
+				NULL, 3, code);
+	}
+	if (status == PG_OK && write)
+		status = pg_redo_write(fd, offset, token,
+			PG_HOGG_REDO_TOKEN_SIZE, code);
+	else if (status == PG_OK)
+		status = pg_redo_read_bytes(fd, file.st_size, offset, token,
+			PG_HOGG_REDO_TOKEN_SIZE, code);
+	if (status == PG_OK && write && fsync(fd))
+		status = pg_redo_io(code);
+	if (fd >= 0 && close(fd) && status == PG_OK)
+		status = pg_redo_io(code);
+	return status;
+}
+
+enum pg_view_action {
+	PG_VIEW_SAVE, PG_VIEW_PREPARE, PG_VIEW_FORGET, PG_VIEW_ACCEPT
+};
+
+/* Only the accepted length and native change stamps are mutable. A torn
+ * update cannot authorize reuse unless it exactly matches the archive. */
+static pg_status pg_view_epoch(int parent, const char *leaf, int archive_fd,
+	const struct stat *archive, pg_view_action action, uint8_t *epoch,
+	int *code)
+{
+	char *name = pg_view_epoch_name(leaf);
+
+	if (!name)
+		return PG_NOMEM;
+	struct stat file = {};
+	int fd = -1;
+	int access = action == PG_VIEW_ACCEPT ? O_RDWR : O_RDONLY;
+	pg_status status = pg_view_open_epoch(parent, name, archive, access,
+		&fd, epoch, &file, code);
+
+	auto work = [&]() -> pg_status {
+		bool create = status == PG_NOT_FOUND && action == PG_VIEW_SAVE;
+
+		if (!create && status != PG_OK)
+			return status;
+		if (action == PG_VIEW_FORGET)
+			return PG_OK;
+		uint8_t stamp[PG_VIEW_STAMP];
+		if (!pg_view_stamp(archive_fd, archive, stamp))
+			return PG_UNSUPPORTED;
+		if (create) {
+			memcpy(epoch, pg_epoch_tag, 8);
+			pg_wire_u64(epoch + 8, (uint64_t)archive->st_dev);
+			pg_wire_u64(epoch + 16, (uint64_t)archive->st_ino);
+			status = pg_redo_random(epoch + 24, code);
+			if (status != PG_OK)
+				return status;
+			return pg_view_create(parent, name, epoch,
+				PG_VIEW_EPOCH, stamp, sizeof(stamp), code);
+		}
+		if (action == PG_VIEW_ACCEPT) {
+			status = pg_redo_write(fd, PG_VIEW_EPOCH, stamp,
+				sizeof(stamp), code);
+			if (status == PG_OK && fsync(fd))
+				status = pg_redo_io(code);
+			return status;
+		}
+		return pg_view_compare_stamp(fd, &file, stamp, code);
+	};
+
+	status = work();
+	if (fd >= 0 && close(fd) && status == PG_OK)
+		status = pg_redo_io(code);
+	if (action == PG_VIEW_FORGET) {
+		if (status == PG_NOT_FOUND || status == PG_CONFLICT)
+			status = PG_OK;
+		else if (status == PG_OK) {
+			struct stat named;
+			if (fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW))
+				status = pg_redo_io(code);
+			else if (!pg_native_stat_same(&file, &named))
+				status = PG_CONFLICT;
+			else if (unlinkat(parent, name, 0) || fsync(parent))
+				status = pg_redo_io(code);
+		}
+	}
+	free(name);
+	return status;
+}
+
+static pg_status pg_view_accept(const pg_redo_location *location, int fd,
+	int *code)
+{
+	struct stat archive;
+
+	if (fstat(fd, &archive))
+		return pg_redo_io(code);
+	uint8_t epoch[PG_VIEW_EPOCH];
+	pg_status status = pg_view_epoch(location->parent, location->archive,
+		fd, &archive, PG_VIEW_ACCEPT, epoch, code);
+
+	return status == PG_NOT_FOUND || status == PG_CONFLICT ? PG_OK : status;
+}
+
+/* A native writer lease covers the presence check and mutation. */
+static pg_status pg_view_existing(const char *archive, int fd,
+	const struct stat *identity, pg_view_action action, int *code)
+{
+	char *name = pg_view_epoch_name(archive);
+
+	if (!name)
+		return PG_NOMEM;
+	struct stat file;
+	int found = lstat(name, &file);
+	int result = errno;
+
+	free(name);
+	if (found) {
+		if (result == ENOENT || result == ENAMETOOLONG)
+			return PG_OK;
+		*code = result;
+		return PG_IO;
+	}
+	int parent = -1;
+	char *leaf = NULL;
+	pg_status status = pg_view_parent(archive, &parent, &leaf, code);
+
+	uint8_t epoch[PG_VIEW_EPOCH];
+	if (status == PG_OK)
+		status = pg_view_epoch(parent, leaf, fd, identity, action,
+			epoch, code);
+	if (parent >= 0 && close(parent) && status == PG_OK)
+		status = pg_redo_io(code);
+	free(leaf);
+	return status;
+}
+
+pg_status pg_hogg_view_revoke(const char *archive,
+	const struct stat *identity, int *code)
+{
+	pg_status status = pg_view_existing(archive, -1, identity,
+		PG_VIEW_FORGET, code);
+	return status == PG_CONFLICT ? PG_OK : status;
+}
+
+pg_status pg_hogg_view_session_guard(const char *path, int fd,
+	const struct stat *identity, const pg_hogg_session *session, int *code)
+{
+	if (!session->sequence)
+		return pg_view_existing(path, fd, identity,
+			PG_VIEW_PREPARE, code);
+	uint64_t stamp[4];
+
+	if (session->stamp_valid &&
+		session->length == (uint64_t)identity->st_size &&
+		pg_session_stamp(fd, identity, stamp) &&
+		!memcmp(stamp, session->stamp, sizeof(stamp)))
+		return PG_OK;
+	/* An unfinished write and an external writer cannot be distinguished.
+	 * Resume the durable batch but retire any unverified older views. */
+	return pg_hogg_view_revoke(path, identity, code);
+}
+
+static void pg_view_digest(const uint8_t *header, const uint8_t *image,
+	size_t size, uint8_t out[16])
+{
+	pg_md5 hash;
+
+	pg_md5_init(&hash);
+	pg_md5_update(&hash, header, PG_VIEW_HEADER - 16);
+	pg_md5_update(&hash, image, size);
+	pg_md5_finish(&hash, out);
+}
+
+static pg_status pg_view_save_image(int fd, uint64_t length, int parent,
+	const char *leaf, uint8_t *image, size_t size, uint8_t *header,
+	int *code)
+{
+	pg_status status = pg_redo_read_bytes(fd, length, 0, image, size, code);
+
+	if (status == PG_OK)
+		status = pg_redo_validate_image(fd, image, size, length, code);
+	if (status != PG_OK)
+		return status;
+	pg_view_digest(header, image, size, header + PG_VIEW_HEADER - 16);
+	return pg_view_create(parent, leaf, header, PG_VIEW_HEADER,
+		image, size, code);
+}
+
+static pg_status pg_view_load_image(int parent, const char *leaf,
+	uint8_t *image, size_t size, const uint8_t *expected, int *code)
+{
+	struct stat file = {};
+	int fd = -1;
+	pg_status status = pg_view_file(parent, leaf, &fd, &file, code);
+
+	if (status == PG_OK && (uint64_t)file.st_size != PG_VIEW_HEADER + size)
+		status = PG_STALE;
+	uint8_t header[PG_VIEW_HEADER];
+	if (status == PG_OK)
+		status = pg_redo_read_bytes(fd, file.st_size, 0, header,
+			sizeof(header), code);
+	if (status == PG_OK && memcmp(header, expected, PG_VIEW_HEADER - 16))
+		status = PG_STALE;
+	if (status == PG_OK)
+		status = pg_redo_read_bytes(fd, file.st_size, sizeof(header),
+			image, size, code);
+	uint8_t digest[16];
+	if (status == PG_OK) {
+		pg_view_digest(header, image, size, digest);
+		if (memcmp(header + sizeof(header) - 16, digest, 16))
+			status = PG_CHECKSUM;
+	}
+	if (fd >= 0 && close(fd) && status == PG_OK)
+		status = pg_redo_io(code);
+	return status;
+}
+
+static pg_status pg_view_control(pg_context *context, const char *path,
+	const char *view, pg_view_action action,
+	const pg_hogg_transaction_id *id, pg_error *error)
+{
+	if (!context || !path || !*path ||
+		(action != PG_VIEW_FORGET && (!view || !*view)) ||
+		(action == PG_VIEW_PREPARE && !pg_transaction_id_valid(id)))
+		return pg_result(PG_INVALID, error);
+	pg_context_lock(context);
+	pg_redo_location location = {-1, NULL, NULL};
+	struct stat archive = {};
+	int fd = -1, parent = -1, code = 0;
+	char *leaf = NULL;
+	uint8_t header[PG_VIEW_HEADER] = {};
+	memcpy(header, pg_view_tag, 8);
+	uint8_t *image = NULL;
+	bool published = false;
+
+	auto work = [&]() -> pg_status {
+		pg_status status = pg_prepared_lock(context, path, &location,
+			&fd, &archive, &code);
+
+		if (status == PG_OK)
+			status = pg_hogg_mutation_guard(path, &code);
+		if (status != PG_OK)
+			return status;
+		if (action == PG_VIEW_FORGET)
+			return pg_view_epoch(location.parent, location.archive,
+				fd, &archive, action, header + 8, &code);
+
+		uint8_t hogg[24];
+		uint64_t length = (uint64_t)archive.st_size;
+		status = pg_redo_read_bytes(fd, length, 0, hogg, sizeof(hogg),
+			&code);
+		if (status != PG_OK)
+			return status;
+		uint64_t size = 24 + (uint64_t)pg_read_u16(hogg + 6) +
+			pg_read_u16(hogg + 20) + pg_read_u32(hogg + 8) +
+			pg_read_u32(hogg + 12);
+		pg_redo_geometry geometry;
+		status = pg_redo_parse_geometry(hogg, size, length, &geometry);
+		if (status != PG_OK)
+			return status;
+		if (size > SIZE_MAX - PG_VIEW_HEADER)
+			return PG_LIMIT;
+		status = pg_view_parent(view, &parent, &leaf, &code);
+		if (status == PG_OK)
+			status = pg_view_epoch(location.parent,
+				location.archive, fd, &archive, action,
+				header + 8, &code);
+		if (status != PG_OK)
+			return status;
+		image = (uint8_t *)malloc((size_t)size);
+		if (!image)
+			return PG_NOMEM;
+		if (action == PG_VIEW_SAVE)
+			return pg_view_save_image(fd, length, parent, leaf,
+				image, (size_t)size, header, &code);
+		status = pg_view_load_image(parent, leaf, image, (size_t)size,
+			header, &code);
+		if (status != PG_OK)
+			return status;
+		published = true;
+		return pg_redo_save(path, fd, &archive, image, (size_t)size,
+			length, length, id, error, true);
+	};
+
+	pg_status status = work();
+	free(image);
+	free(leaf);
+	if (parent >= 0 && close(parent) && status == PG_OK)
+		status = pg_redo_io(&code);
+	status = pg_redo_close(&location, fd, status, &code);
+	pg_context_unlock(context);
+	if (published && error && error->status == status)
+		return status;
+	return pg_native_result(status, code, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_view_save(pg_context *context,
+	const char *archive, const char *view_path, pg_error *error)
+{
+	return pg_view_control(context, archive, view_path, PG_VIEW_SAVE,
+		NULL, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_view_prepare(pg_context *context,
+	const char *archive, const char *view_path,
+	const pg_hogg_transaction_id *id, pg_error *error)
+{
+	return pg_view_control(context, archive, view_path, PG_VIEW_PREPARE,
+		id, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_views_forget(pg_context *context,
+	const char *archive, pg_error *error)
+{
+	return pg_view_control(context, archive, NULL, PG_VIEW_FORGET,
+		NULL, error);
 }

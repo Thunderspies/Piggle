@@ -47,6 +47,7 @@ struct pg_hogg_batch {
 	uint64_t partial;
 	pg_hogg_session session;
 	bool persistent;
+	bool preserve_views;
 	bool header_ready;
 	pg_writer *live_writer;
 	int finished;
@@ -818,11 +819,14 @@ static pg_status pg_batch_prepare(pg_hogg_batch *batch,
 		batch->original_data_file = base.layout.data_file;
 		batch->original_slot = UINT32_MAX;
 	}
-	if (status == PG_OK && batch->persistent)
+	if (status == PG_OK && batch->persistent && !batch->preserve_views)
 		status = pg_batch_gaps(&base, batch->original_length);
 	if (status == PG_OK)
 		status = pg_batch_plan(batch, &base, edits, count, &layout,
 			data_ea);
+	if (status == PG_OK && batch->preserve_views &&
+		layout.end != base.layout.end)
+		status = PG_UNSUPPORTED;
 	uint64_t cursor = batch->original_length;
 
 	if (cursor < layout.end)
@@ -1107,7 +1111,7 @@ static pg_status pg_batch_begin(pg_context *context,
 	size_t count,
 	const pg_hogg_transaction_id *id, pg_hogg_batch **out,
 	pg_hogg_batch_progress *progress,
-	pg_error *error)
+	pg_error *error, bool preserve_views = false)
 {
 	if (out)
 		*out = NULL;
@@ -1120,7 +1124,8 @@ static pg_status pg_batch_begin(pg_context *context,
 	pg_source_options options = {PG_HOGG10, PG_WRITE, checksum_domain};
 	pg_source *source = NULL;
 	pg_status status = id ? pg_source_open_hogg_session(context, archive,
-		&options, &source, error) : pg_source_open(context, archive,
+		&options, &source, error, preserve_views) :
+		pg_source_open(context, archive,
 		&options, &source, error);
 
 	if (status != PG_OK)
@@ -1141,6 +1146,7 @@ static pg_status pg_batch_begin(pg_context *context,
 	batch->staged_length = (uint64_t)source->identity.st_size;
 	batch->original_length = batch->staged_length;
 	batch->persistent = id != NULL;
+	batch->preserve_views = preserve_views;
 	if (id) {
 		status = pg_hogg_session_load(source->native_path, source->fd,
 			&source->identity, id, &batch->session, &native_code);
@@ -1149,6 +1155,10 @@ static pg_status pg_batch_begin(pg_context *context,
 		else if (status == PG_NOT_FOUND)
 			status = PG_OK;
 	}
+	if (status == PG_OK && preserve_views)
+		status = pg_hogg_view_session_guard(source->native_path,
+			source->fd, &source->identity, &batch->session,
+			&native_code);
 	if (status == PG_OK)
 		status = named ? pg_batch_prepare_named(batch, named, count) :
 			pg_batch_prepare(batch, edits, count);
@@ -1193,7 +1203,8 @@ static pg_status pg_batch_open_session(pg_context *context,
 	const pg_hogg_edit *edits, const pg_hogg_named_edit *named,
 	size_t count,
 	const pg_hogg_transaction_id *id, pg_hogg_batch **out,
-	pg_hogg_batch_progress *progress, pg_error *error)
+	pg_hogg_batch_progress *progress, pg_error *error,
+	bool preserve_views = false)
 {
 	const pg_hogg_transaction_id empty = {};
 
@@ -1205,7 +1216,7 @@ static pg_status pg_batch_open_session(pg_context *context,
 			sizeof(id->bytes)))
 		return pg_result(PG_INVALID, error);
 	return pg_batch_begin(context, archive, checksum_domain, edits, named,
-		count, id, out, progress, error);
+		count, id, out, progress, error, preserve_views);
 }
 
 PG_API pg_status PG_CALL pg_hogg_batch_open_session(pg_context *context,
@@ -1235,6 +1246,16 @@ PG_API pg_status PG_CALL pg_hogg_batch_open_named_session(pg_context *context,
 {
 	return pg_batch_open_session(context, archive, checksum_domain, NULL,
 		edits, count, id, out, progress, error);
+}
+
+PG_API pg_status PG_CALL pg_hogg_batch_open_view_session(pg_context *context,
+	const char *archive, uint32_t checksum_domain,
+	const pg_hogg_named_edit *edits, size_t count,
+	const pg_hogg_transaction_id *id, pg_hogg_batch **out,
+	pg_hogg_batch_progress *progress, pg_error *error)
+{
+	return pg_batch_open_session(context, archive, checksum_domain, NULL,
+		edits, count, id, out, progress, error, true);
 }
 
 PG_API pg_status PG_CALL pg_hogg_batch_measure(const pg_hogg_batch *batch,

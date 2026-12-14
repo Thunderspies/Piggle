@@ -113,6 +113,40 @@ PG_API pg_status PG_CALL pg_hogg_batch_open_named_session(pg_context *context,
 		const pg_hogg_transaction_id *id, pg_hogg_batch **out,
 		pg_hogg_batch_progress *progress, pg_error *error);
 
+/* Optional views preserve the stored extents of previously accepted HOGGs.
+ * Save captures the metadata of a clean batch-compatible HOGG. view_path
+ * must be a new file in caller-controlled storage. Keep the archive and
+ * its adjacent .piggle-views marker together. Delete an unwanted view
+ * file to drop it. Forget revokes every saved view of this installation.
+ * Ordinary writable source opens retire the marker before granting access.
+ * All operations require an exclusive lease; exclude external writers and
+ * forget views on external change. These APIs do not hash game payloads.
+ */
+#define PG_HOGG_RETAINED_VIEWS 1
+PG_API pg_status PG_CALL pg_hogg_view_save(pg_context *context,
+		const char *archive, const char *view_path, pg_error *error);
+PG_API pg_status PG_CALL pg_hogg_views_forget(pg_context *context,
+		const char *archive, pg_error *error);
+
+/* Stage a saved table for existing transaction_apply/discard. An absent
+ * or revoked epoch or replaced archive cannot restore an old view. An
+ * unexplained length or native change-stamp mismatch returns STALE.
+ * Unchanged table geometry and a regular, singly linked file are required.
+ */
+PG_API pg_status PG_CALL pg_hogg_view_prepare(pg_context *context,
+		const char *archive, const char *view_path,
+		const pg_hogg_transaction_id *id, pg_error *error);
+
+/* Like open_named_session, reserving prior payloads and DataLists.
+ * New payloads append; table growth returns UNSUPPORTED. The caller can
+ * forget old views and use an ordinary session to change the geometry.
+ */
+PG_API pg_status PG_CALL pg_hogg_batch_open_view_session(pg_context *context,
+		const char *archive, uint32_t checksum_domain,
+		const pg_hogg_named_edit *edits, size_t count,
+		const pg_hogg_transaction_id *id, pg_hogg_batch **out,
+		pg_hogg_batch_progress *progress, pg_error *error);
+
 enum {
 	PG_HOGG_TRANSACTION_ABSENT = 0,
 	PG_HOGG_TRANSACTION_STAGING,
@@ -309,6 +343,16 @@ typedef struct pg_hogg_candidate {
 PG_API pg_status PG_CALL pg_hogg_scan_open(pg_context *context,
 		const char *archive, uint32_t checksum_domain,
 		pg_hogg_scan **out, pg_error *error);
+
+/* Inspect only the matching unselected retained view as PG_HOGG_REDO.
+ * An ordinary prepared batch returns UNSUPPORTED.
+ * Reading or verifying candidates holds the archive lease until scan_close.
+ * A selected redo needs recovery. A different prepared ID returns CONFLICT.
+ */
+PG_API pg_status PG_CALL pg_hogg_scan_open_prepared(pg_context *context,
+		const char *archive, uint32_t checksum_domain,
+		const pg_hogg_transaction_id *id, pg_hogg_scan **out,
+		pg_error *error);
 
 /* Visit live user slots in physical order, current view first. END means
  * exhaustion. Candidate statuses here describe metadata and range validity.

@@ -171,3 +171,12 @@ Feature: Physical deletion and format-aware archive editing
     When I apply the named transaction from a new context
     Then the replacement is visible and the prepare record is retired
     And the named batch addition, removal and cached headers are visible
+
+  @EDIT-021
+  Scenario: Restore a retained HOGG view after reopening
+    Given I have removed an archived entry while retaining its prior view
+    When I prepare the prior HOGG view
+    Then I can read the removed entry through the unpublished HOGG view
+    When I reopen the HOGG being updated for reading
+    And I apply the prepared update from a new context
+    Then its original entry is still visible
